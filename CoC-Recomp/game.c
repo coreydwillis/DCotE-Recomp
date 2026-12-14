@@ -8,6 +8,7 @@
 // `app --prepare <game folder>` checks the folder and makes the game code for this Mac, and starts nothing: see prepare().
 #include "rt32.h"
 #include "convert32.h"
+#include "enhance.h"
 #include "fixes.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
@@ -286,6 +287,11 @@ int main(int argc, char **argv) {
     };
     for (size_t i = 0; i < sizeof dw / sizeof dw[0]; i++)
         rt_registry_default(key, dw[i].name, 4 /* REG_DWORD */, &dw[i].v, 4);
+#ifndef __APPLE__
+    // the game's own anti-aliasing. macOS has others in its place (d3d9_enhance.m)
+    const uint32_t samples = rt_enh && rt_enh->aa ? 1u << rt_enh->aa : 0;   // D3DMULTISAMPLE_TYPE: 0, 2, 4, 8
+    rt_registry_set(key, "MultisampleMode", 4, &samples, 4);
+#endif
     rt_run();
     return 0;
 }
