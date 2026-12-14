@@ -71,6 +71,8 @@
 5b60f3 if (R_ecx == 0) { R_eax = 0u; R_esp = (uint32_t)(R_esp + 0x8u); } else { PUSHL(0x5b60f8u); F_59a930(c); }
 # 0x5bbf1e (cmp byte [eax+0x41], 0): the same for a character that is missing
 5bbf1e { uint8_t a = R_eax ? rd8((uint32_t)(R_eax + 0x41u)) : (uint8_t)0u, b = (uint8_t)0x0u, r; r = (uint8_t)(a - b); cf = a < b; of = (((a ^ b) & (a ^ r)) >> 7) & 1; zf = ((r) & 0xFFu) == 0; sf = ((r) >> 7) & 1; pr = (uint8_t)(r); }
+# 0x5c011b (call 0x5c76a0, 12 bytes of arguments): the combat positions near a character, for a zone (edi) the level doesn't have
+5c011b { extern int coc_no_waypoints(uint32_t, uint32_t, uint32_t); if (coc_no_waypoints(R_ebx, rd32((uint32_t)(R_esi + 0x4u)), R_edi)) { R_esp = (uint32_t)(R_esp + 0xcu); } else { PUSHL(0x5c0120u); F_5c76a0(c); } }
 # 0x42a5a7 (mov [edx], esi): the ammunition after a shot
 42a5a7 { extern int coc_cheat_ammo(void); if (!coc_cheat_ammo()) wr32((uint32_t)(R_edx), R_esi); }
 # 0x4ad496 (push 0x641478): the name of the setting that unlocks the bonus content
