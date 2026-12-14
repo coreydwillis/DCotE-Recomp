@@ -1,5 +1,5 @@
 // The part of Apple's AudioToolbox that the runtime uses, on SDL 3 (linux/audio_sdl.c): the output unit, and the spatial
-// mixer with a simple left and right balance in place of Apple's headphone processing. The names and the meaning of the
+// mixer with a model of the head in place of Apple's headphone processing. The names and the meaning of the
 // values are Apple's; the numbers are our own.
 #pragma once
 #include <stdint.h>
