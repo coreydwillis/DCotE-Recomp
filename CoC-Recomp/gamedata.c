@@ -144,7 +144,6 @@ static void settings_xml(void) {
 
 // ---- cheats in the code (patches.txt) ----
 int coc_cheat_ammo(void) { return coc_cfg.ammo; }
-int coc_cheat_film(void) { return coc_cfg.no_film; }
 uint32_t coc_bonus_key(void) { return bonus_on ? 0x6413C0u : 0x641478u; }   // "StartWithBlackScreen", "AllContentUnlocked"
 
 // ---- cheats in the level scripts ----

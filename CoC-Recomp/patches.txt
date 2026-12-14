@@ -73,8 +73,6 @@
 5bbf1e { uint8_t a = R_eax ? rd8((uint32_t)(R_eax + 0x41u)) : (uint8_t)0u, b = (uint8_t)0x0u, r; r = (uint8_t)(a - b); cf = a < b; of = (((a ^ b) & (a ^ r)) >> 7) & 1; zf = ((r) & 0xFFu) == 0; sf = ((r) >> 7) & 1; pr = (uint8_t)(r); }
 # 0x42a5a7 (mov [edx], esi): the ammunition after a shot
 42a5a7 { extern int coc_cheat_ammo(void); if (!coc_cheat_ammo()) wr32((uint32_t)(R_edx), R_esi); }
-# 0x604de2 (mov [esp+0x14], edx): the film effects of a scene
-604de2 { extern int coc_cheat_film(void); wrs32((uint32_t)(R_esp + 0x14u), coc_cheat_film() && R_edx == 1u ? 0u : R_edx); }
 # 0x4ad496 (push 0x641478): the name of the setting that unlocks the bonus content
 4ad496 { extern uint32_t coc_bonus_key(void); PUSHL(coc_bonus_key()); }
 # 0x41f5d0 (sub esp, 0x20c: a notice of the save menu)
