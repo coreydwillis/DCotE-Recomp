@@ -88,6 +88,7 @@ static void post_activate_app(int on) {
 }
 int rt_cocoa_foreground(void) { return __atomic_load_n(&app_active_sent, __ATOMIC_RELAXED) == 1; }
 
+static uint64_t quit_at;   // when the player closed the window. The game thread reads it too
 static int paused_now;
 static uint64_t paused_total_ns;
 static uint64_t mono_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
@@ -95,7 +96,7 @@ int rt_paused(void) { return __atomic_load_n(&paused_now, __ATOMIC_RELAXED); }
 uint64_t rt_clock_ns(void) { return mono_ns() - __atomic_load_n(&paused_total_ns, __ATOMIC_RELAXED); }
 void rt_pause_point(void) {
     // only a game that had the foreground and lost it: some desktops open a window without giving it the focus
-    if (rt_headless || __atomic_load_n(&app_active_sent, __ATOMIC_RELAXED)) return;
+    if (rt_headless || __atomic_load_n(&app_active_sent, __ATOMIC_RELAXED) || __atomic_load_n(&quit_at, __ATOMIC_RELAXED)) return;
     uint64_t t0 = mono_ns();
     __atomic_store_n(&paused_now, 1, __ATOMIC_RELAXED);
     rt_log("[sdl] the game is in the background: it is paused");
@@ -197,7 +198,13 @@ static void SDLCALL create_main(void *p) {
         __atomic_store_n(&app_active_sent, 1, __ATOMIC_RELAXED);
         rt_post_message(a->hwnd, 0x001C, 1, 0);   // WM_ACTIVATEAPP
         rt_post_message(a->hwnd, 0x0006, 1, 0);   // WM_ACTIVATE
-    } else SDL_RaiseWindow(a->win);
+    } else {
+        SDL_RaiseWindow(a->win);
+        // Windows makes the window of a program that starts the active one. The game draws nothing before it hears that, and
+        // on Wayland a window gets the focus only after its first picture: waiting for the focus here would never end
+        if (app_active_sent == 1) rt_post_message(a->hwnd, 0x001C, 1, 0); else post_activate_app(1);
+        rt_post_message(a->hwnd, 0x0006, 1, 0);
+    }
     input_schedule(a->hwnd);
 }
 void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h) {
@@ -257,6 +264,8 @@ static void video_start(void) {
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
     SDL_SetAppMetadata(rt_game.name, NULL, NULL);
     if (!SDL_Init(SDL_INIT_VIDEO)) rt_fatal("The window system can't be used: %s", SDL_GetError());
+    const char *desktop = getenv("XDG_CURRENT_DESKTOP");
+    rt_log("[sdl] SDL %d, %s, desktop %s", SDL_GetVersion(), SDL_GetCurrentVideoDriver(), desktop ? desktop : "unknown");
 }
 static int running;
 void rt_cocoa_screen_size(int *w, int *h) {
@@ -287,6 +296,11 @@ static void event(const SDL_Event *e) {
     switch (e->type) {
     case SDL_EVENT_QUIT:
         for (int i = 0; i < nwindows; i++) rt_post_message(windows[i].hwnd, 0x0010, 0, 0);   // WM_CLOSE
+        if (!quit_at) {
+            rt_log("[sdl] the window was closed");
+            __atomic_store_n(&quit_at, mono_ns(), __ATOMIC_RELAXED);
+        }
+        post_activate_app(1);   // a paused game has to continue to see the message
         break;
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED: if ((w = by_id(e->window.windowID)) && nwindows > 1) rt_post_message(w->hwnd, 0x0010, 0, 0); break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
@@ -306,6 +320,26 @@ static void event(const SDL_Event *e) {
     default: break;
     }
 }
+// For the log of a game that shows nothing, and the end of one that doesn't react to a closed window
+uint32_t d3d9_frame(void);   // d3d9_linux.h: the pictures so far
+static void watch(void) {
+    static uint64_t opened;
+    static int said;
+    uint64_t now = mono_ns();
+    if (quit_at && now - quit_at > 10000000000ull) {
+        rt_log("[sdl] the game did not end in 10 s, so it is stopped");
+        fflush(NULL);
+        _exit(0);
+    }
+    if (said == 2 || !nwindows) return;
+    if (!opened) opened = now;
+    double s = (double)(now - opened) / 1e9;
+    if (d3d9_frame()) { rt_log("[sdl] the first picture came after %.1f s", s); said = 2; }
+    else if (!said && s > 20.0) {
+        rt_log("[sdl] no picture after 20 s (active %d, focus %d)", app_active_sent, SDL_GetKeyboardFocus() != NULL);
+        said = 1;
+    }
+}
 static void (*game_main)(void);
 static void *game_thread(void *p) { (void)p; game_main(); return NULL; }
 void rt_cocoa_run(void (*fn)(void)) {
@@ -322,5 +356,6 @@ void rt_cocoa_run(void (*fn)(void)) {
         SDL_Event e;
         if (SDL_WaitEventTimeout(&e, npresses ? 10 : 250)) do event(&e); while (SDL_PollEvent(&e));
         input_run();
+        watch();
     }
 }

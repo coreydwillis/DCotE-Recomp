@@ -573,6 +573,8 @@ SHIM(d3d9_Direct3DCreate9, 1) {
     if (d && !d->GetAdapterCount()) { d->Release(); d = nullptr; }
 #ifdef __linux__
     if (!d) rt_fatal("The game needs a graphics driver with Vulkan 1.3 or newer (%s). Update the system and its graphics drivers, then try again.", reason.c_str());
+    D3DADAPTER_IDENTIFIER9 id = {};
+    if (SUCCEEDED(d->GetAdapterIdentifier(0, 0, &id))) rt_log("[d3d9] graphics card: %s", id.Description);
 #endif
     rt_log("[d3d9] Direct3DCreate9(%u) -> %p", ARG(0), (void *)d);
     return wrap(d, '3');
