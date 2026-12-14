@@ -67,7 +67,7 @@ extern void (*rt_dinput_poll_hook)(void);   // dinput8.c
 enum { T_TITLE, T_GAME, T_2X, T_AO, T_OFF, T_LOW, T_MEDIUM, T_HIGH, T_ON,
        T_TONEMAP, T_HDR, T_CONTACT, T_SKIP, T_BLOOM, T_SHADOWS, T_SUBS, T_RECOMMENDED, T_ALL,
        T_CALIB, T_PEAK, T_PAPER, T_FOV, T_SANITY, T_S75, T_S50, T_S25, T_AA, T_HRTF, T_RAWMOUSE, T_GI, T_GRAIN,
-       T_MSAA2, T_MSAA4, T_MSAA8,
+       T_MSAA2, T_MSAA4, T_MSAA8, T_SPEAKERS, T_HEADPHONES, T_SURROUND,
        T_AA_NATIVE, T_AA_QUALITY, T_AA_BALANCED, T_AA_PERF, T_TSR_NATIVE, T_TSR_QUALITY, T_TSR_BALANCED, T_TSR_PERF,
        T_NITS0, T_NITS_END = T_NITS0 + RT_ENH_HDR_PEAKS - 1,     // the values of RT_ENH_HDR_PEAK_NITS
        T_BRI0, T_BRI_END = T_BRI0 + RT_ENH_HDR_PAPERS - 1,       // the values of RT_ENH_HDR_PAPER_NITS
@@ -88,7 +88,7 @@ static const char *const txt[T_COUNT] = {
 #else
     [T_AA] = "Anti-Aliasing (restart)",
 #endif
-    [T_MSAA2] = "2x MSAA", [T_MSAA4] = "4x MSAA", [T_MSAA8] = "8x MSAA", [T_HRTF] = "Headphone Audio (HRTF)", [T_RAWMOUSE] = "Modern Mouse",
+    [T_MSAA2] = "2x MSAA", [T_MSAA4] = "4x MSAA", [T_MSAA8] = "8x MSAA", [T_HRTF] = "Sound Output", [T_SPEAKERS] = "Speakers", [T_HEADPHONES] = "Headphones", [T_SURROUND] = "5.1 Surround (restart)", [T_RAWMOUSE] = "Modern Mouse",
     [T_GI] = "Global Illumination (RTGI)", [T_GRAIN] = "Film Grain",
     // Anti-Aliasing: MetalFX or MTSR, anti-aliasing at the size of the screen, or upscaling from 1/1.5, 1/1.7 or 1/2 of it
     [T_AA_NATIVE] = "MetalFX Native", [T_AA_QUALITY] = "MetalFX Quality (1.5x)", [T_AA_BALANCED] = "MetalFX Balanced (1.7x)",
@@ -141,7 +141,7 @@ const CocEnhKey coc_enh_keys[] = {
 #else
     {"anti_aliasing", offsetof(RtEnh, aa), 3, 0},   // MSAA 1: 2x, 2: 4x, 3: 8x, from the next start (game.c)
 #endif
-    {"headphone_audio", offsetof(RtEnh, hrtf), 1, 0},
+    {"headphone_audio", offsetof(RtEnh, hrtf), 2, 0},   // 1: headphones; 2: 5.1 surround, from the next start
     {"global_illumination", offsetof(RtEnh, gi), 3, 0},
     {"film_grain", offsetof(RtEnh, grain), 1, 0},   // 0: the game's film grain; 1: off
     // Menu settings of which the file has a finer value (fixes.h): here is the nearest step for the menus. The names are
@@ -586,7 +586,7 @@ void coc_enh_build_menu(CPU *c) {
 #else
     add_enum(c, menu, T_AA, (const int[]){T_OFF, T_MSAA2, T_MSAA4, T_MSAA8}, 4, K_AA);
 #endif
-    add_enum(c, menu, T_HRTF, (const int[]){T_OFF, T_ON}, 2, K_HRTF);
+    add_enum(c, menu, T_HRTF, (const int[]){T_SPEAKERS, T_HEADPHONES, T_SURROUND}, 3, K_HRTF);
     add_enum(c, menu, T_RAWMOUSE, (const int[]){T_OFF, T_ON}, 2, K_RAWMOUSE);
 #ifdef __APPLE__
     add_enum(c, menu, T_GI, (const int[]){T_OFF, T_LOW, T_MEDIUM, T_HIGH}, 4, K_GI);

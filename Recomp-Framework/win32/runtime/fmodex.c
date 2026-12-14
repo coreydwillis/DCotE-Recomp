@@ -25,6 +25,7 @@
 #undef R
 #include "rt32.h"
 #include "rt_enh.h"
+#include "surround.h"
 #include <AudioToolbox/AudioToolbox.h>
 #include <math.h>
 
@@ -259,7 +260,7 @@ static void chan_stop_locked(Chan *ch) {
     ch->gen++;
 }
 static int chan_live(const Chan *ch) { return ch->used && ch->playing && !ch->paused && ch->sound >= 0; }
-static int hrtf_on(void) { return rt_enh && rt_enh->hrtf; }
+static int hrtf_on(void) { return rt_enh && rt_enh->hrtf == 1; }
 // mixes n frames of channel ch into outl/outr with the gains gl/gr and the frequency factor fm. mono: the HRTF input
 // (outl only, gain gl). Locked.
 static void chan_mix(Chan *ch, float *outl, float *outr, UInt32 n, float gl, float gr, float fm, int mono) {
@@ -365,6 +366,60 @@ static OSStatus out_render(void *ref, AudioUnitRenderActionFlags *fl, const Audi
     }
     return noErr;
 }
+// 5.1 surround: the output unit's input, without the mixer. The other sounds, and the music, are in the front speakers.
+static OSStatus surround_render(void *ref, AudioUnitRenderActionFlags *fl, const AudioTimeStamp *ts, UInt32 bus, UInt32 n, AudioBufferList *io) {
+    (void)ref; (void)ts; (void)bus;
+    float *out[SURROUND];
+    for (UInt32 c = 0; c < io->mNumberBuffers; c++) memset(io->mBuffers[c].mData, 0, io->mBuffers[c].mDataByteSize);
+    if (io->mNumberBuffers < SURROUND || rt_paused()) { *fl |= kAudioUnitRenderAction_OutputIsSilence; return noErr; }
+    for (int c = 0; c < SURROUND; c++) out[c] = io->mBuffers[c].mData;
+    pthread_mutex_lock(&mx);
+    for (int i = 0; i < MAXCH; i++) {
+        Chan *ch = &chans[i];
+        if (!chan_live(ch)) continue;
+        if (!(ch->mode & M_3D)) { chan_mix(ch, out[0], out[1], n, ch->vol, ch->vol, 1, 0); continue; }
+        float az, el, att, fm, gain[SURROUND], part[256];
+        direction(ch, &az, &el, &att, &fm);
+        surround_gains(az, el, gain);
+        for (UInt32 at = 0; at < n && chan_live(ch);) {
+            UInt32 m = n - at < 256 ? n - at : 256;
+            memset(part, 0, m * sizeof *part);
+            chan_mix(ch, part, NULL, m, ch->vol * att, 0, fm, 1);
+            for (int c = 0; c < SURROUND; c++)
+                if (gain[c] > 0) for (UInt32 k = 0; k < m; k++) out[c][at + k] += part[k] * gain[c];
+            at += m;
+        }
+    }
+    pthread_mutex_unlock(&mx);
+    for (int c = 0; c < SURROUND; c++)
+        for (UInt32 k = 0; k < n; k++) out[c][k] = out[c][k] > 1 ? 1 : out[c][k] < -1 ? -1 : out[c][k];
+    return noErr;
+}
+// 1: the output plays in 5.1. 0: the device has fewer speakers, or refuses, and the sound is stereo as without the setting
+static int surround_start(AudioStreamBasicDescription f) {
+    AudioStreamBasicDescription device = {0};
+    UInt32 size = sizeof device;
+    OSStatus e = AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &device, &size);
+    if (e || device.mChannelsPerFrame < SURROUND) {
+        rt_log("[fmod] 5.1 surround: the sound device has %u channels; stereo", (unsigned)device.mChannelsPerFrame);
+        return 0;
+    }
+    f.mChannelsPerFrame = SURROUND;
+    AudioChannelLayout layout = {.mChannelLayoutTag = kAudioChannelLayoutTag_MPEG_5_1_A};
+    AURenderCallbackStruct cb = {surround_render, NULL};
+    if ((e = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &f, sizeof f)) ||
+        (e = AudioUnitSetProperty(unit, kAudioUnitProperty_AudioChannelLayout, kAudioUnitScope_Input, 0, &layout, sizeof layout)) ||
+        (e = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof cb)) ||
+        (e = AudioUnitInitialize(unit)) ||
+        (rt_mute && (e = AudioUnitSetParameter(unit, kHALOutputParam_Volume, kAudioUnitScope_Global, 0, 0.0f, 0))) ||
+        (e = AudioOutputUnitStart(unit))) {
+        rt_log("[fmod] 5.1 surround did not start (OSStatus %d); stereo", (int)e);
+        AudioUnitUninitialize(unit);
+        return 0;
+    }
+    rt_log("[fmod] output: 5.1 surround");
+    return 1;
+}
 static void audio_stop(void) {
     if (unit) { AudioOutputUnitStop(unit); AudioUnitUninitialize(unit); AudioComponentInstanceDispose(unit); unit = NULL; }
     if (mixer) { AudioUnitUninitialize(mixer); AudioComponentInstanceDispose(mixer); mixer = NULL; }
@@ -373,13 +428,19 @@ static int audio_start(void) {
     AudioComponentDescription d = {kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput, kAudioUnitManufacturer_Apple, 0, 0};
     AudioComponent comp = AudioComponentFindNext(NULL, &d);
     if (!comp || AudioComponentInstanceNew(comp, &unit)) { rt_log("[fmod] no audio output device"); unit = NULL; return 0; }
-    AudioComponentDescription md = {kAudioUnitType_Mixer, kAudioUnitSubType_SpatialMixer, kAudioUnitManufacturer_Apple, 0, 0};
-    AudioComponent mcomp = AudioComponentFindNext(NULL, &md);
-    if (!mcomp || AudioComponentInstanceNew(mcomp, &mixer)) { rt_log("[fmod] no AUSpatialMixer"); mixer = NULL; audio_stop(); return 0; }
     AudioStreamBasicDescription f = {0};
     f.mSampleRate = out_rate; f.mFormatID = kAudioFormatLinearPCM;
     f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved;
     f.mChannelsPerFrame = 2; f.mFramesPerPacket = 1; f.mBitsPerChannel = 32; f.mBytesPerFrame = 4; f.mBytesPerPacket = 4;
+    if (rt_enh && rt_enh->hrtf == 2) {
+        if (surround_start(f)) return 1;
+        // a new unit: the refused one may keep its layout
+        AudioComponentInstanceDispose(unit);
+        if (AudioComponentInstanceNew(comp, &unit)) { rt_log("[fmod] no audio output device"); unit = NULL; return 0; }
+    }
+    AudioComponentDescription md = {kAudioUnitType_Mixer, kAudioUnitSubType_SpatialMixer, kAudioUnitManufacturer_Apple, 0, 0};
+    AudioComponent mcomp = AudioComponentFindNext(NULL, &md);
+    if (!mcomp || AudioComponentInstanceNew(mcomp, &mixer)) { rt_log("[fmod] no AUSpatialMixer"); mixer = NULL; audio_stop(); return 0; }
     AudioStreamBasicDescription fm = f; fm.mChannelsPerFrame = 1;
     UInt32 inputs = 1 + MAXCH, maxf = 0, sz = sizeof maxf;
     UInt32 bypass = kSpatialMixerSourceMode_Bypass, point = kSpatialMixerSourceMode_PointSource;

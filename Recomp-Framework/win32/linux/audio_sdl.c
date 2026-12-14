@@ -6,6 +6,7 @@
 
 #define FRAMES 1024   // the most frames in one call of a render callback
 #define BUSES 256
+#define CHANNELS 6
 
 struct AudioComponentImpl { UInt32 type; };
 #define LINE 128      // samples: more than the sound needs to go around a head, also at 96 kHz
@@ -61,7 +62,7 @@ static void SDLCALL feed(void *ref, SDL_AudioStream *stream, int more, int total
     AudioUnit u = ref;
     int channels = (int)u->format.mChannelsPerFrame, sample = (int)u->format.mBitsPerChannel / 8;
     int planar = (u->format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
-    float part[2][FRAMES], mix[2 * FRAMES];
+    float part[CHANNELS][FRAMES], mix[CHANNELS * FRAMES];
     while (more > 0) {
         UInt32 n = (UInt32)(more / (channels * sample));
         if (n > FRAMES) n = FRAMES;
@@ -83,7 +84,7 @@ static void SDLCALL feed(void *ref, SDL_AudioStream *stream, int more, int total
 
 OSStatus AudioUnitInitialize(AudioUnit u) {
     if (u->type != kAudioUnitType_Output) return noErr;
-    if (u->format.mChannelsPerFrame < 1 || u->format.mChannelsPerFrame > 2) return -1;
+    if (u->format.mChannelsPerFrame < 1 || u->format.mChannelsPerFrame > CHANNELS) return -1;
     SDL_AudioSpec spec = {u->format.mFormatFlags & kAudioFormatFlagIsFloat ? SDL_AUDIO_F32 : SDL_AUDIO_S16, (int)u->format.mChannelsPerFrame, (int)u->format.mSampleRate};
     u->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, feed, u);   // it starts paused
     if (!u->stream) { rt_log("[audio] no sound: %s", SDL_GetError()); return -1; }
@@ -99,7 +100,13 @@ OSStatus AudioOutputUnitStart(AudioUnit u) { return u->stream && SDL_ResumeAudio
 OSStatus AudioOutputUnitStop(AudioUnit u) { return u->stream && SDL_PauseAudioStreamDevice(u->stream) ? noErr : -1; }
 
 OSStatus AudioUnitGetProperty(AudioUnit u, UInt32 id, UInt32 scope, UInt32 bus, void *data, UInt32 *size) {
-    (void)u; (void)scope; (void)bus;
+    (void)bus;
+    if (id == kAudioUnitProperty_StreamFormat && scope == kAudioUnitScope_Output && u->type == kAudioUnitType_Output) {
+        SDL_AudioSpec spec;
+        if (*size < sizeof(AudioStreamBasicDescription) || !SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL)) return -1;
+        *(AudioStreamBasicDescription *)data = (AudioStreamBasicDescription){.mSampleRate = spec.freq, .mChannelsPerFrame = (UInt32)spec.channels};
+        return noErr;
+    }
     if (id != kAudioUnitProperty_MaximumFramesPerSlice || *size < sizeof(UInt32)) return -1;
     *(UInt32 *)data = FRAMES;
     *size = sizeof(UInt32);
