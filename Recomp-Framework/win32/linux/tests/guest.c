@@ -72,11 +72,12 @@ static int files(void) {
     return n == 5 && text[0] == 'h' && text[4] == 'o' && listed;
 }
 
-static int created, key;
+static int created, key, active;
 static HWND main_window;
 static LRESULT __attribute__((noinline)) CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_CREATE) created = 1;
     if (m == WM_KEYDOWN) key = (int)wp;
+    if (m == WM_ACTIVATEAPP) active = wp != 0;
     return DefWindowProcA(w, m, wp, lp);
 }
 static int window(void) {
@@ -231,6 +232,8 @@ void start(void) {
     check("threads", threads());
     check("files", files());
     check("a window and a key", window());
+    // a game can wait for this message before it draws, and on Wayland a window without a picture never gets the focus
+    check("active before the first picture", active);
     check("display modes", display_modes());
     check("a Direct3D device", graphics_start());
     check("a triangle", graphics_draw());
