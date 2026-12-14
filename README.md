@@ -10,6 +10,12 @@ DCoTE Recomp runs the game on macOS and Linux in the [Dark Corners of the Earth 
 - A weekly check opens an issue when Alyx-ML's project has something new.
 - `Recomp-Framework` is MIT. `CoC-Recomp` and `MTSR` are Alyx-ML's work and have no license yet. We're asking for one, and will take the test builds down if Alyx-ML doesn't want them here.
 
+## Contributing
+
+Bug reports, suggestions, and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
 The rest of this page is Alyx-ML's readme.
 
 ---

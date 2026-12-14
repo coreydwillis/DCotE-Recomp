@@ -1,0 +1,52 @@
+name: Bug report
+description: Report a problem with the conversion, the runtime, or the build.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a problem while you play, use the [launcher's issues](https://github.com/coreydwillis/DCotE-Launcher/issues). Check the [open issues](https://github.com/coreydwillis/DCotE-Recomp/issues) first. Please don't attach files from the game or the converted game code.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Describe the problem and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: If it doesn't happen every time, say how often.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: DCoTE Recomp version or commit
+      placeholder: 1.6.0-3
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Computer
+      description: The Mac model, or the Linux distribution and graphics card.
+      placeholder: M1 MacBook Air, macOS 26
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Logs
+      description: |
+        Optional. For a crash, attach `game.log` and `convert.log` from `~/Library/Application Support/DCoTE Recomp` on macOS or `~/.local/share/dcote-recomp` on Linux. Look through files before you share them, because issues are public.
