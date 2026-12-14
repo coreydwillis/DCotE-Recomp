@@ -262,6 +262,28 @@ int coc_no_waypoints(uint32_t set, uint32_t tree, uint32_t zone) {
     return 1;
 }
 
+// ---- attackers and threats ----
+// A character has a list of 8 attackers (from +0x18, 20 bytes each, an id or -1) and one of 8 melee threats (from +0xC0,
+// their count at +0xE0). The game's checks for a full list do nothing in the release build, and a ninth entry overwrote
+// other values. Leave it out: an attacker's place is free again a moment after its last attack, and the threats are
+// counted anew each time.
+// 0x592930: a character (the first argument) attacks this one (ecx)
+void I_coc_attacker(CPU *c) {
+    handled = 0;
+    for (uint32_t i = 0; i < 8; i++) {
+        uint32_t id = rd32(c->ecx + 0x18 + 20 * i);
+        if (id == ARG(0) || id == 0xFFFFFFFFu) return;
+    }
+    c->esp += 12;
+    handled = 1;
+}
+
+// 0x592D40: a melee threat for this character (ecx)
+void I_coc_threat(CPU *c) {
+    handled = rd32(c->ecx + 0xE0) >= 8;
+    if (handled) c->esp += 8;
+}
+
 // ---- the save notice ----
 // 0x41F5D0: the notices of saving and loading go below the slots that they would cover (as in CoCFix)
 void I_coc_save_notice(CPU *c) {
