@@ -38,7 +38,7 @@ typedef struct RtEnh {
     int32_t sanity;    // game project: the intensity of the game's visual sanity effects (0 = the game's; the game
                        //    project gives the steps)
     int32_t hrtf;      // 0: 3D sounds with balance panning; 1: 3D sounds through the head-related transfer function (HRTF)
-                       //    of macOS for headphones (fmodex.c)
+                       //    of macOS for headphones (fmodex.c); 2: 5.1 surround, from the next start
     int32_t raw_mouse; // 0: the mouse movement of the pointer (with the pointer acceleration of macOS); 1: the
                        //    unaccelerated movement of the mouse (kCGEventUnacceleratedPointerMovementX and Y, cocoa32.m)
     int32_t gi;        // 0: off; 1..3: screen-space ray-traced global illumination (one bounce of the light of the

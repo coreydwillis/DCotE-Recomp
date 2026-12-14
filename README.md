@@ -90,7 +90,7 @@ The game has a menu **Options > Enhancements**. The menu also shows in the pause
 | Sanity Effects | Game, 75%, 50%, 25%, Off |
 | Film Grain | Game, Off |
 | Anti-Aliasing | Off; MetalFX Native, Quality (1.5x), Balanced (1.7x), Performance (2x); MTSR Native, Quality (1.5x), Balanced (1.7x), Performance (2x) |
-| Headphone Audio (HRTF) | Off, On |
+| Sound Output | Speakers, Headphones, 5.1 Surround (restart) |
 | Raw Mouse Input | Off, On |
 | Global Illumination (RTGI) | Off, Low, Medium, High |
 | Ambient Occlusion | Off, Low, Medium, High |
@@ -122,7 +122,7 @@ HDR Output needs a display with HDR (EDR) support. HDR Output and GT7 Tone Mappi
   - **MTSR** is a temporal super resolution of the developer of this project (https://github.com/Alyx-ML/MTU). It uses Metal 4. MTSR has the same four sizes as MetalFX. With MTSR, the texture LOD bias is 0 with Native, -0.58 with Quality, -0.77 with Balanced and -1 with Performance, as the MTSR package specifies. The app does not give the movement of characters and doors to MTSR, only the movement of the camera. The GPU time of a frame with MTSR was not measured.
   - When the camera goes to a different place in one frame (a cut), the scaler starts with no history, so the old image does not show in the new view.
 - **Raw Mouse Input** gives the game the movement of the mouse without the pointer acceleration of macOS. The same mouse movement then always turns the view by the same angle. The mouse sensitivity can feel different. If necessary, change the mouse sensitivity of the game.
-- **Headphone Audio (HRTF)** plays the 3D sounds of the game through the spatial audio of macOS for headphones (the head-related transfer function of the AUSpatialMixer, with your personalized spatial audio profile when macOS has one). Use it with headphones. Without it, 3D sounds use left-right panning.
+- **Sound Output**: **5.1 Surround** needs a sound device with six or more channels. With fewer, the sound is stereo. **Headphones** plays the 3D sounds of the game through the spatial audio of macOS for headphones (the head-related transfer function of the AUSpatialMixer, with your personalized spatial audio profile when macOS has one). Use it with headphones. With **Speakers**, 3D sounds use left-right panning.
 - **Contact shadows** use a fixed light straight above the scene, so they do not move when the camera moves. A surface that faces away from that light gets no contact shadow.
 
 ### HDR Calibration
