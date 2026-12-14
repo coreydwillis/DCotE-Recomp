@@ -1,5 +1,5 @@
 // Changes of the game's data, all in memory: the game folder stays as it is.
-//   - mod packs: the files of <data folder>/Mods/Active take the place of the files of the game folder, and its
+//   - mods: the files of <game folder>/mods take the place of the files of the game folder, as on Windows, and its
 //     Settings/<name>.xml that of the settings XMLs inside the game (as sucklead's DCoTEHook does it)
 //   - cheats, skipped intro videos, the Modern key layout for new players
 // The offsets of the XMLs and of the scripts come from DCoTEHook, DCoTEPatch and CoCFix: CREDITS.md of the launcher.
@@ -340,7 +340,7 @@ static void modern_keys(void) {
 
 void coc_fixes_init(void) {
     struct stat st;
-    int r = snprintf(mods_dir, sizeof mods_dir, "%s/Mods/Active", rt_data_dir);
+    int r = snprintf(mods_dir, sizeof mods_dir, "%s/../mods", rt_game_dir);
     if (r <= 0 || (size_t)r >= sizeof mods_dir || stat(mods_dir, &st) || !S_ISDIR(st.st_mode)) mods_dir[0] = 0;
     if (mods_dir[0]) {
         rt_log("[mods] %s", mods_dir);
