@@ -3,7 +3,7 @@ name: Linux
 
 on:
   push:
-    branches: [main, linux]
+    branches: [main, "linux*"]
     paths-ignore: ["**.md"]
   pull_request:
   workflow_dispatch:

@@ -18,6 +18,7 @@ int main(int argc, char **argv) {
     if (!dirname_r(exe, rt_game_dir) || chdir(rt_game_dir)) { perror(rt_game_dir); return 1; }
     snprintf(rt_data_dir, sizeof rt_data_dir, "%s/data-folder", rt_game_dir);
     mkdir(rt_data_dir, 0755);
+    d3d9_enh_ui_vs("Test.vsh", 95);
     rt_init(exe);
     rt_run();
     return 0;
