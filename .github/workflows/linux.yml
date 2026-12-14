@@ -46,7 +46,8 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: deps
-          key: linux-deps-${{ hashFiles('Recomp-Framework/win32/linux/deps.sh') }}
+          # SDL and FFmpeg have the path of the folder in their .pc files, and it has the repository's name
+          key: linux-deps-${{ github.event.repository.name }}-${{ hashFiles('Recomp-Framework/win32/linux/deps.sh') }}
       - name: SDL, FFmpeg, DXVK and the compiler
         timeout-minutes: 20
         run: bash linux/deps.sh ../../deps
