@@ -763,7 +763,6 @@ The HDR Calibration menu now has the two settings of the Capcom RE Engine (Resid
 - Cause on macOS: the runtime gave the game `NSEvent.deltaX` and `deltaY`. These are the movements of the pointer, with the pointer acceleration of macOS.
 - Change (`cocoa32.m`; setting **Raw Mouse Input**, `raw_mouse_input`; `rt_enh.h` `raw_mouse`): with the setting, the movement is `kCGEventUnacceleratedPointerMovementX` and `kCGEventUnacceleratedPointerMovementY` of the event (CoreGraphics, `CGEventTypes.h` of the macOS 27.3 SDK). The first movement is written to the log, with the accelerated values. The default is Off. The Enhancements menu has 12 settings.
 - Verified: a headless run with `raw_mouse_input=1` showed "raw mouse input on" and "12 settings".
-- Changed in 1.6.0-5: a player reported that the view barely turned. The counts now come from `GCMouse`, a trackpad gives the movement of the pointer, and the coalescing of mouse events is off (`mouse_move.h`). The log has the totals of each.
 - Not verified: the movement of a real mouse or trackpad with the setting. The headless runs have no mouse events. The unaccelerated values have the units of the device, so the game's mouse sensitivity can need a different value.
 
 ### Game Mode
