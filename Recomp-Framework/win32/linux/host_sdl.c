@@ -185,13 +185,13 @@ static void input_run(void) {
         }
 }
 
-typedef struct { uint32_t hwnd; const char *title; int w, h, on; SDL_Window *win; } Ask;
+typedef struct { uint32_t hwnd; const char *title; int w, h, on; SDL_Window *win; char why[300]; } Ask;
 static void SDLCALL create_main(void *p) {
     Ask *a = p;
     if (nwindows == 16) return;
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_VULKAN | (rt_headless ? SDL_WINDOW_HIDDEN : 0);
     a->win = SDL_CreateWindow(a->title ? a->title : "", a->w, a->h, flags);
-    if (!a->win) { rt_log("[sdl] no window: %s", SDL_GetError()); return; }
+    if (!a->win) { snprintf(a->why, sizeof a->why, "%s", SDL_GetError()); return; }   // SDL keeps it for this thread only
     windows[nwindows++] = (Window){a->hwnd, a->win, a->w, a->h};
     if (rt_headless) {
         __atomic_store_n(&app_active_sent, 1, __ATOMIC_RELAXED);
@@ -201,8 +201,11 @@ static void SDLCALL create_main(void *p) {
     input_schedule(a->hwnd);
 }
 void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h) {
-    Ask a = {hwnd, title, w, h, 0, NULL};
-    if (!SDL_RunOnMainThread(create_main, &a, true) || !a.win) rt_fatal("The game's window can't be opened: %s", SDL_GetError());
+    Ask a = {.hwnd = hwnd, .title = title, .w = w, .h = h};
+    SDL_RunOnMainThread(create_main, &a, true);
+    if (!a.win && strcasestr(a.why, "vulkan"))
+        rt_fatal("The game needs a graphics driver with Vulkan 1.3 or newer (%s). Update the system and its graphics drivers, then try again.", a.why);
+    if (!a.win) rt_fatal("The game's window can't be opened: %s", a.why);
     return a.win;
 }
 static void SDLCALL size_main(void *p) {
