@@ -80,6 +80,13 @@ const char *rt_host_path(const char *win, char *out, size_t n) {
     }
     if (s) { for (; *s && k + 1 < sizeof tmp; s++) tmp[k++] = *s; tmp[k] = 0; }
     for (char *p = tmp; *p; p++) if (*p == '\\') *p = '/';
+#ifdef __linux__
+    if (!strpbrk(tmp, "*?")) rt_fix_case(tmp, sizeof tmp);
+    else {   // a search: the folder exists, the rest is a pattern
+        char *name = strrchr(tmp, '/');
+        if (name) { *name = 0; rt_fix_case(tmp, sizeof tmp); *name = '/'; }
+    }
+#endif
     snprintf(out, n, "%s", tmp);
     return out;
 }

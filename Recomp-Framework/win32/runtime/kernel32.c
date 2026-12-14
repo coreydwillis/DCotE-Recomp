@@ -509,7 +509,12 @@ static int find_next(Handle *f, uint32_t fd) {
         if (stat(full, &st)) continue;
         memset(G2H(fd), 0, 320);
         wr32(fd, attrs_of(&st));
-        unix_to_filetime(st.st_birthtime, fd + 4); unix_to_filetime(st.st_atime, fd + 12); unix_to_filetime(st.st_mtime, fd + 20);
+#ifdef __linux__
+        time_t made = st.st_ctime < st.st_mtime ? st.st_ctime : st.st_mtime;   // stat has no time of creation
+#else
+        time_t made = st.st_birthtime;
+#endif
+        unix_to_filetime(made, fd + 4); unix_to_filetime(st.st_atime, fd + 12); unix_to_filetime(st.st_mtime, fd + 20);
         wr32(fd + 28, (uint32_t)((uint64_t)st.st_size >> 32)); wr32(fd + 32, (uint32_t)st.st_size);
         snprintf((char *)G2H(fd + 44), 260, "%s", e->d_name);
         return 1;
