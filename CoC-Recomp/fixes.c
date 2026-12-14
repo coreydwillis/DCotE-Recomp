@@ -249,6 +249,19 @@ void I_coc_loading_done(CPU *c) {
     rt_log("[fixes] loading screen: %.1f s, held for %u ms", (double)rdf(LOAD_TIME), now_ms() - start);
 }
 
+// ---- combat positions ----
+// 0x5C011B, GetWaypointsInRange: a level without an .AI3 file has no combat positions, and a character can stand outside
+// every zone. The game's check of the zone does nothing in the release build, and it crashed. Answer with an empty set,
+// as when no position is near: the character goes straight to its target. The set has 16 words of bits, then 8 (the bytes
+// of a block) and 512 (the number of bits).
+int coc_no_waypoints(uint32_t set, uint32_t tree, uint32_t zone) {
+    if (zone < rd16(tree + 4)) return 0;
+    for (uint32_t i = 0; i < 16; i++) wr32(set + 4 * i, 0);
+    wr32(set + 0x40, 8);
+    wr32(set + 0x44, 512);
+    return 1;
+}
+
 // ---- the save notice ----
 // 0x41F5D0: the notices of saving and loading go below the slots that they would cover (as in CoCFix)
 void I_coc_save_notice(CPU *c) {
