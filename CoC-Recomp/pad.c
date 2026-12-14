@@ -4,18 +4,19 @@
 // controller and gives the game the keys and mouse buttons that the player's own key configuration has for each action.
 //
 //   Left stick      walk, with the speed of the tilt   Right stick     look around
-//   A (south)       Jump                               B (east)        Sneak
-//   X (west)        Reload                             Y (north)       Action
+//   A (south)       Action                             B (east)        Crouch
+//   X (west)        Reload                             Y (north)       Jump
 //   Left shoulder   Quick Heal                         Right shoulder  next weapon
 //   Left trigger    Aim                                Right trigger   Fire
-//   Left stick      analog lean on and off (option)    Right stick     Crouch
-//   D-pad           Holster, Lean Left, Lean Right     Back            Inventory
+//   Left stick      analog lean on and off (option)    Right stick     Sneak
+//   D-pad up, down  Skip Scene, Hide/Show Weapon       D-pad sides     Lean Left, Lean Right
+//   Back            Inventory
 //   Start           Escape (pause menu, back in menus)
 // The actions are those of pad_buttons below. In menus the sticks move the pointer, the D-pad gives the arrow keys, and
 // A is Return after the D-pad and a click after the pointer.
 //
-// Key configuration: Options/Configuration.Data of the game (a 0x16a-byte header, its first 32-bit value is the file
-// size), or the game's default table (0x642298) before the file exists. Both have 17-byte records {u32 action, u8 device,
+// Key configuration: Options/Configuration.Data of the game (its first 32-bit value is the file size; the table
+// comes after the other options), or the game's default table (0x642298) before the file exists. Both have 17-byte records {u32 action, u8 device,
 // u32 code, u32 flags, u32 name}: device 1 is the keyboard and code a DirectInput key (DIK); device 0 is the mouse and
 // code 6 to 9 a button, 2 the wheel down, 5 the wheel up. name is the number of the action's text.
 #include "rt32.h"
@@ -66,6 +67,12 @@ static uint32_t pulse_until, view_pressed, menu_dpad, menu_pulse_end, menu_next_
 static uint16_t rumble_low, rumble_high;
 static uint64_t last_ns, last_detect_ns, last_binds_ns;
 
+static int is_record(const uint8_t *r) {
+    uint32_t action, text;
+    memcpy(&action, r, 4);
+    memcpy(&text, r + 13, 4);
+    return action < 256 && r[4] <= 2 && text >= 100 && text < 2000;
+}
 static void add_binds(const uint8_t *r, size_t n) {
     memset(binds, 0, sizeof binds);
     for (; n >= 17; r += 17, n -= 17) {
@@ -91,8 +98,14 @@ static void binds_load(void) {
         size_t n = f ? fread(b, 1, sizeof b, f) : 0;
         if (f) fclose(f);
         if (n >= 4) memcpy(&size, b, 4);
-        if (n >= 0x16a && n < sizeof b && size == n && (n - 0x16a) % 17 == 0) {
-            add_binds(b + 0x16a, n - 0x16a);
+        size_t at = 8, end = 0;                             // the table: the first run of at least 18 records
+        for (; n < sizeof b && size == n && at + 18 * 17 <= n; at++) {
+            for (end = at; end + 17 <= n && is_record(b + end); end += 17) { }
+            if (end - at >= 18 * 17) break;
+            end = 0;
+        }
+        if (end) {
+            add_binds(b + at, end - at);
             binds_mtime = st.st_mtimespec;
             binds_from = 1;
             rt_log("[pad] the keys of %s", p);
