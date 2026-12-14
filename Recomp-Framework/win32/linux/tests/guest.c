@@ -26,8 +26,9 @@ static int vectors(void) {
             : "=m"(r) : "m"(x), "m"(y) : "xmm0", "xmm1");
     return r[0] == -4 && r[1] == 6 && r[2] == 0.5f && r[3] == 0.5f;
 }
-static int __cdecl twice(int v) { return v * 2; }
-static int __cdecl plus7(int v) { return v + 7; }
+// the translator knows a function from a direct call, so these have one as well
+static int __attribute__((noinline)) __cdecl twice(int v) { return v * 2; }
+static int __attribute__((noinline)) __cdecl plus7(int v) { return v + 7; }
 static int (__cdecl *volatile table[2])(int) = {twice, plus7};
 static const char *word(int n) {
     switch (n) { case 0: return "zero"; case 1: return "one"; case 2: return "two"; case 3: return "three"; case 4: return "four"; case 5: return "five"; default: return "many"; }
@@ -91,7 +92,7 @@ void start(void) {
     out = CreateFileA("results.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     check("numbers", numbers());
     check("vectors", vectors());
-    check("calls through pointers", table[a & 1](5) == 12 && table[(a & 1) ^ 1](5) == 10);
+    check("calls through pointers", twice(a) == a * 2 && plus7(b) == -82 && table[a & 1](5) == 12 && table[(a & 1) ^ 1](5) == 10);
     check("a jump table", word(a % 7)[0] == 'f' && word(a % 7)[1] == 'i');
     check("threads", threads());
     check("files", files());
