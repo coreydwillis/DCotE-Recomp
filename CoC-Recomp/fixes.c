@@ -7,6 +7,7 @@
 // arguments from the stack; the patch then returns (coc_handled).
 #include "rt32.h"
 #include "fixes.h"
+#include "look.h"
 #include <math.h>
 #include <string.h>
 #include <time.h>
@@ -121,12 +122,9 @@ double coc_look_base(void) {
     slider = (slider < 0.0 ? 0.0 : slider > 1.0 ? 1.0 : slider) * 2.0;
     return slider * (rot > 0.0 ? rot : 400.0);
 }
-// The look scale: radians = counts x scale x coc_look_base. Modern Mouse: 0.022 degrees x the sensitivity for a count.
-float coc_look_mul(void) {
-    double base = coc_look_base();
-    if (!coc_cfg.modern_mouse || !(base > 0.0)) return 1.0f / 65535.0f;   // the game's own
-    return (float)((double)coc_cfg.sensitivity / 100.0 * 0.022 * M_PI / 180.0 / base);
-}
+// the two factors of look.h that the game gets
+float coc_look_mul(void) { return look_scale(coc_cfg.modern_mouse, coc_cfg.sensitivity, coc_look_base()); }
+double coc_look_time(double frame_time, double sixty) { return look_time(coc_cfg.modern_mouse, frame_time, sixty); }
 // 0x54C140, the player's look controller, each frame
 void I_coc_look(CPU *c) { (void)c; __atomic_store_n(&look_tick, now_ms(), __ATOMIC_RELAXED); look_seen = 1; }
 
