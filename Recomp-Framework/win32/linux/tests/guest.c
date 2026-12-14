@@ -98,12 +98,13 @@ static int window(void) {
 
 // Direct3D 9: a blue picture with a red triangle in it, read back
 static IDirect3DDevice9 *device;
+static D3DPRESENT_PARAMETERS pp;
 static DWORD pixel(int px, int py) {
     IDirect3DSurface9 *back = NULL, *copy = NULL;
     D3DLOCKED_RECT lock;
     DWORD v = 1;
     IDirect3DDevice9_GetRenderTarget(device, 0, &back);
-    IDirect3DDevice9_CreateOffscreenPlainSurface(device, 640, 480, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &copy, NULL);
+    IDirect3DDevice9_CreateOffscreenPlainSurface(device, pp.BackBufferWidth, pp.BackBufferHeight, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &copy, NULL);
     if (back && copy && SUCCEEDED(IDirect3DDevice9_GetRenderTargetData(device, back, copy)) &&
         SUCCEEDED(IDirect3DSurface9_LockRect(copy, &lock, NULL, D3DLOCK_READONLY))) {
         v = ((DWORD *)((char *)lock.pBits + py * lock.Pitch))[px] & 0xFFFFFF;
@@ -115,7 +116,6 @@ static DWORD pixel(int px, int py) {
 }
 static int graphics_start(void) {
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
-    D3DPRESENT_PARAMETERS pp = {0};
     if (!d3d) return 0;
     pp.BackBufferWidth = 640; pp.BackBufferHeight = 480; pp.BackBufferFormat = D3DFMT_X8R8G8B8; pp.BackBufferCount = 1;
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD; pp.hDeviceWindow = main_window; pp.FullScreen_RefreshRateInHz = 60;
@@ -142,6 +142,35 @@ static int graphics_draw(void) {
     IDirect3DDevice9_EndScene(device);
     return pixel(150, 150) == 0xFF0000 && pixel(600, 450) == 0x0000FF;
 }
+// on a wide screen the pointer keeps its shape and moves with the interface, which is in the 4:3 area in the middle
+static int graphics_pointer(void) {
+    static const Vertex v[4] = {{100, 100, 0, 1, 0xFFFF0000}, {164, 100, 0, 1, 0xFFFF0000}, {100, 164, 0, 1, 0xFFFF0000}, {164, 164, 0, 1, 0xFFFF0000}};
+    if (!device) return 0;
+    pp.BackBufferWidth = 1280; pp.BackBufferHeight = 720;
+    if (FAILED(IDirect3DDevice9_Reset(device, &pp))) return 0;
+    IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF0000FF, 1.0f, 0);
+    IDirect3DDevice9_BeginScene(device);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+    IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLESTRIP, 2, v, sizeof(Vertex));
+    IDirect3DDevice9_EndScene(device);
+    return pixel(110, 110) == 0x0000FF && pixel(230, 110) == 0x0000FF && pixel(240, 110) == 0xFF0000 && pixel(290, 160) == 0xFF0000 && pixel(305, 110) == 0x0000FF;
+}
+// the brightness setting of a game is a gamma ramp
+static int graphics_brightness(void) {
+    static D3DGAMMARAMP ramp;
+    if (!device) return 0;
+    for (int i = 0; i < 256; i++) { ramp.red[i] = (WORD)((i > 127 ? 255 : i * 2) << 8); ramp.green[i] = (WORD)(i << 8); ramp.blue[i] = (WORD)((i / 2) << 8); }
+    IDirect3DDevice9_SetGammaRamp(device, 0, 0, &ramp);
+    IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, 0xFF404080, 1.0f, 0);
+    IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL);
+    // the picture that was shown is in the only back buffer
+    DWORD shown = pixel(600, 300);
+    say("     shown: "); char hex[9] = {0};
+    for (int i = 0; i < 6; i++) hex[i] = "0123456789ABCDEF"[shown >> (20 - 4 * i) & 15];
+    say(hex); say("\r\n");
+    return shown == 0x804040;
+}
 // a full-screen game asks for 60 Hz: 60 pictures take about a second
 static int graphics_pace(void) {
     if (!device) return 0;
@@ -165,6 +194,8 @@ void start(void) {
     check("a Direct3D device", graphics_start());
     check("a triangle", graphics_draw());
     check("60 pictures a second", graphics_pace());
+    check("a pointer on a wide screen", graphics_pointer());
+    check("brightness", graphics_brightness());
     say(failed ? "failed\r\n" : "passed\r\n");
     CloseHandle(out);
     ExitProcess((UINT)failed);

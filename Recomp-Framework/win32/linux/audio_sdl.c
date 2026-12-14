@@ -2,12 +2,23 @@
 #include "rt32.h"
 #include <AudioToolbox/AudioToolbox.h>
 #include <SDL3/SDL.h>
+#include <math.h>
 
 #define FRAMES 1024   // the most frames in one call of a render callback
 #define BUSES 256
 
 struct AudioComponentImpl { UInt32 type; };
-typedef struct { AURenderCallbackStruct cb; float azimuth, gain; int on, channels; } Bus;
+#define LINE 128      // samples: more than the sound needs to go around a head, also at 96 kHz
+
+typedef struct { float x1, y1, delay, shade; } Ear;
+typedef struct {
+    AURenderCallbackStruct cb;
+    float azimuth, elevation, gain;
+    int on, channels, heard;              // heard: the ears go on from the last call
+    float line[LINE];                     // the last samples
+    unsigned at;
+    Ear ear[2];
+} Bus;
 struct AudioUnitImpl {
     UInt32 type;
     AudioStreamBasicDescription format;   // of the output
@@ -125,11 +136,45 @@ OSStatus AudioUnitSetParameter(AudioUnit u, UInt32 id, UInt32 scope, UInt32 bus,
     }
     if (u->type != kAudioUnitType_Mixer || scope != kAudioUnitScope_Input || bus >= u->buses) return -1;
     if (id == kSpatialMixerParam_Azimuth) u->bus[bus].azimuth = v;
+    else if (id == kSpatialMixerParam_Elevation) u->bus[bus].elevation = v;
     else if (id == kSpatialMixerParam_Gain) u->bus[bus].gain = powf(10.0f, v / 20.0f);
-    else if (id == kSpatialMixerParam_Enable) u->bus[bus].on = v != 0.0f;
+    else if (id == kSpatialMixerParam_Enable) { u->bus[bus].on = v != 0.0f; u->bus[bus].heard = 0; }
     return noErr;
 }
-// the mixer: the stereo input as it is, and each mono input at its angle (0 in front, 90 on the right)
+// A sound at an angle (0 in front, 90 on the right), as the two ears hear it: it gets to the farther ear later, and the head
+// takes its high sounds away. This is the sphere model of Brown and Duda, "A Structural Model for Binaural Sound Synthesis"
+// (1998), with the delay of Woodworth. Sounds from behind are a little duller, because of the outer ear.
+static void place(Bus *b, float rate, const float *in, float *left, float *right, UInt32 n) {
+    const float radius = 0.0875f, speed = 343.0f, pi = (float)M_PI, beta = 2 * speed / radius, k = 2 * rate;
+    float az = b->azimuth * pi / 180, el = b->elevation * pi / 180;
+    float side = sinf(az) * cosf(el), behind = fmaxf(0, -cosf(az) * cosf(el));
+    float delay[2], shade[2];
+    for (int e = 0; e < 2; e++) {
+        float angle = acosf(fminf(1, fmaxf(-1, e ? side : -side)));   // between the sound and the ear's direction
+        delay[e] = radius / speed * (angle < pi / 2 ? 1 - cosf(angle) : 1 + angle - pi / 2) * rate;
+        shade[e] = (1.05f + 0.95f * cosf(angle * 180 / 150)) * (1 - 0.35f * behind);
+        if (!b->heard) b->ear[e] = (Ear){0, 0, delay[e], shade[e]};
+    }
+    if (!b->heard) memset(b->line, 0, sizeof b->line);
+    b->heard = 1;
+    float *out[2] = {left, right};
+    for (UInt32 i = 0; i < n; i++) {
+        b->line[b->at = (b->at + 1) % LINE] = in[i];
+        for (int e = 0; e < 2; e++) {
+            Ear *a = &b->ear[e];
+            float t = (float)(i + 1) / (float)n;                      // no clicks when the sound moves
+            float d = a->delay + (delay[e] - a->delay) * t, s = a->shade + (shade[e] - a->shade) * t;
+            unsigned whole = (unsigned)d;
+            float part = d - (float)whole;
+            float x = b->line[(b->at + LINE - whole) % LINE] * (1 - part) + b->line[(b->at + LINE - whole - 1) % LINE] * part;
+            float y = ((s * k + beta) * x + (beta - s * k) * a->x1 - (beta - k) * a->y1) / (k + beta);
+            a->x1 = x; a->y1 = y;
+            out[e][i] += y * b->gain * 0.7f;                          // as loud as without headphones
+        }
+    }
+    for (int e = 0; e < 2; e++) { b->ear[e].delay = delay[e]; b->ear[e].shade = shade[e]; }
+}
+// the mixer: the stereo input as it is, and each mono input at its place
 OSStatus AudioUnitRender(AudioUnit u, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 n, AudioBufferList *io) {
     (void)bus;
     if (u->type != kAudioUnitType_Mixer || n > FRAMES || io->mNumberBuffers != 2) return -1;
@@ -145,13 +190,8 @@ OSStatus AudioUnitRender(AudioUnit u, AudioUnitRenderActionFlags *flags, const A
         OSStatus e = b->cb.inputProc(b->cb.inputProcRefCon, &f, ts, i, n, &list);
         if (e) return e;
         if (f & kAudioUnitRenderAction_OutputIsSilence) { silent++; continue; }
-        float l = b->gain, r = b->gain;
-        if (b->channels == 1) {
-            float side = sinf(b->azimuth * (float)M_PI / 180.0f), angle = (side + 1.0f) * (float)M_PI / 4.0f;
-            l *= cosf(angle); r *= sinf(angle);
-        }
-        const float *second = b->channels == 1 ? in[0] : in[1];
-        for (UInt32 k = 0; k < n; k++) { left[k] += in[0][k] * l; right[k] += second[k] * r; }
+        if (b->channels == 1) { place(b, u->format.mSampleRate > 0 ? (float)u->format.mSampleRate : 48000, in[0], left, right, n); continue; }
+        for (UInt32 k = 0; k < n; k++) { left[k] += in[0][k] * b->gain; right[k] += in[1][k] * b->gain; }
     }
     if (silent == u->buses) *flags |= kAudioUnitRenderAction_OutputIsSilence;
     return noErr;

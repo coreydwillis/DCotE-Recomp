@@ -386,7 +386,7 @@ const ComMethod device_m[] = {
     FWD("SetCursorPosition", "iiu", 11), FWD("ShowCursor", "u", 12), FWD("CreateAdditionalSwapChain", "POW", 13),
     FWD("GetSwapChain", "uOW", 14), FWD("GetNumberOfSwapChains", "", 15), LINUX_OWN(SPC("Reset", 2, m_Reset), FWD("Reset", "P", 16)),
     LINUX_OWN(SPC("Present", 5, m_Present), FWD("Present", "ppWn", 17)), FWD("GetBackBuffer", "uuuOS", 18), FWD("GetRasterStatus", "up", 19),
-    FWD("SetDialogBoxMode", "u", 20), FWD("SetGammaRamp", "uup", 21), FWD("GetGammaRamp", "up", 22),
+    FWD("SetDialogBoxMode", "u", 20), LINUX_OWN(SPC("SetGammaRamp", 4, m_SetGammaRamp), FWD("SetGammaRamp", "uup", 21)), LINUX_OWN(SPC("GetGammaRamp", 3, m_GetGammaRamp), FWD("GetGammaRamp", "up", 22)),
     FWD("CreateTexture", "uuuuuuOTn", 23), FWD("CreateVolumeTexture", "uuuuuuuOVn", 24), FWD("CreateCubeTexture", "uuuuuOCn", 25),
     FWD("CreateVertexBuffer", "uuuuOBn", 26), FWD("CreateIndexBuffer", "uuuuOXn", 27), FWD("CreateRenderTarget", "uuuuuuOSn", 28),
     FWD("CreateDepthStencilSurface", "uuuuuuOSn", 29), FWD("UpdateSurface", "IpIp", 30), FWD("UpdateTexture", "II", 31),
@@ -405,8 +405,8 @@ const ComMethod device_m[] = {
     FWD("SetCurrentTexturePalette", "u", 73), FWD("GetCurrentTexturePalette", "p", 74), FWD("SetScissorRect", "p", 75),
     FWD("GetScissorRect", "p", 76), FWD("SetSoftwareVertexProcessing", "u", 77), FWD("GetSoftwareVertexProcessing", "", 78),
     SPC("SetNPatchMode", 2, m_SetNPatchMode), SPC("GetNPatchMode", 1, m_GetNPatchMode),
-    FWD("DrawPrimitive", "uuu", 81), FWD("DrawIndexedPrimitive", "uiuuuu", 82), FWD("DrawPrimitiveUP", "uupu", 83),
-    FWD("DrawIndexedPrimitiveUP", "uuuupupu", 84), FWD("ProcessVertices", "uuuIIu", 85), FWD("CreateVertexDeclaration", "pOD", 86),
+    LINUX_OWN(SPC("DrawPrimitive", 4, m_DrawPrimitive), FWD("DrawPrimitive", "uuu", 81)), LINUX_OWN(SPC("DrawIndexedPrimitive", 7, m_DrawIndexedPrimitive), FWD("DrawIndexedPrimitive", "uiuuuu", 82)), LINUX_OWN(SPC("DrawPrimitiveUP", 5, m_DrawPrimitiveUP), FWD("DrawPrimitiveUP", "uupu", 83)),
+    LINUX_OWN(SPC("DrawIndexedPrimitiveUP", 9, m_DrawIndexedPrimitiveUP), FWD("DrawIndexedPrimitiveUP", "uuuupupu", 84)), FWD("ProcessVertices", "uuuIIu", 85), FWD("CreateVertexDeclaration", "pOD", 86),
     FWD("SetVertexDeclaration", "I", 87), FWD("GetVertexDeclaration", "OD", 88), FWD("SetFVF", "u", 89), FWD("GetFVF", "p", 90),
     LINUX_OWN(SPC("CreateVertexShader", 3, m_CreateVertexShader), FWD("CreateVertexShader", "pOK", 91)), FWD("SetVertexShader", "I", 92), FWD("GetVertexShader", "OK", 93),
     FWD("SetVertexShaderConstantF", "upu", 94), FWD("GetVertexShaderConstantF", "upu", 95),
@@ -527,6 +527,7 @@ PFN_Create9 load_backend() {
     std::vector<std::string> tries;
     if (path) tries.push_back(path);
 #ifdef __linux__
+    tries.push_back(std::string(rt_exe_dir) + "/../lib/libdxvk_d3d9.so.0");
     tries.push_back(std::string(rt_exe_dir) + "/libdxvk_d3d9.so.0");
     tries.push_back("libdxvk_d3d9.so.0");
     setenv("DXVK_WSI_DRIVER", "SDL3", 1);   // host_sdl.c
