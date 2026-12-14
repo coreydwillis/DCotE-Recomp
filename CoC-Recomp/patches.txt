@@ -108,3 +108,9 @@
 4e1438 { extern float coc_ui_pack(float); FPUSH(c, (double)coc_ui_pack(rdf(0x68ac70u))); }
 # 0x4e145c (fld [0x68ac70]): the same factor
 4e145c { extern float coc_ui_pack(float); FPUSH(c, (double)coc_ui_pack(rdf(0x68ac70u))); }
+# 0x51e635 (call 0x463cf0: a lamp's CORONA object gives its groups to the callback 0x51e560)
+51e635 { extern void coc_corona(uint32_t); coc_corona(R_esi); PUSHL(0x51e63au); F_463cf0(c); coc_corona(0u); }
+# 0x51e560 (mov eax, [esp+8]: the callback)
+51e560 { extern void I_coc_corona_group(CPU *); I_coc_corona_group(c); } R_eax = rds32((uint32_t)(R_esp + 0x8u));
+# 0x46de6e (call 0x45f5e0: a group of the scene is drawn)
+46de6e { extern void I_coc_scene_group(CPU *); PUSHL(0x46de73u); I_coc_scene_group(c); }

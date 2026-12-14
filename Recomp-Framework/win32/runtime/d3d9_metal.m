@@ -82,6 +82,10 @@ static void g_init(void) {
     pthread_mutex_init(&g_mu, &a);
     pthread_mutexattr_destroy(&a);
 }
+// for the game project: the frames so far, and 1 while its own pretransformed draws belong to the scene, not to the interface
+static uint32_t g_frame;
+uint32_t d3d9_frame(void) { return g_frame; }
+int rt_draw_world;
 // a COM method body that runs under the device mutex and an autorelease pool
 #define METHOD(name) static uint32_t name##_(CPU *c, ComObj *self, const ComMethod *m); \
     static uint32_t name(CPU *c, ComObj *self, const ComMethod *m) { \
@@ -3127,7 +3131,7 @@ static uint32_t draw(Device *d, uint32_t pt, uint32_t prims, int indexed, uint32
     tm_note(d);
     float ky = d->ui_ky;
     d->ui_ky = 1.0f; d->ui_bx = d->ui_by = 0.0f; d->ui_video = 0;
-    d->ui_k = ui_draw_scale(d, n, indexed, first, base, i32, icpu, up);
+    d->ui_k = rt_draw_world ? 1.0f : ui_draw_scale(d, n, indexed, first, base, i32, icpu, up);
     if (ky != d->ui_ky) d->vsc_dirty = d->ffc_dirty = 1;
     if (d->ui_video) {             // the video covers the picture: all of it is black first
         end_pass(d);
@@ -3605,6 +3609,7 @@ static uint32_t swap_present(Device *d, Swap *sw, uint32_t srp, uint32_t drp, ui
     // at most three frames in flight
     d->frame_serial[d->frame % 3] = s;
     d->frame++;
+    g_frame = d->frame;
     if (rt_verbose && (d->frame == 1 || d->frame % 600 == 0)) {
         rt_log("[d3d9] frame %u presented: back buffer %ux%u -> drawable %ux%u, %llu draws, %llu not drawn since the last report",
                d->frame, bb->w, bb->h, DW, DH, (unsigned long long)d->stat_draws, (unsigned long long)d->stat_skipped);
@@ -4841,12 +4846,8 @@ METHOD(dev_SetFVF) {
     return D3D_OK;
 }
 METHOD(dev_GetFVF) { DEVICE; if (!M(1)) return D3DERR_INVALIDCALL; wr32(M(1), d->st.fvf); return D3D_OK; }
-static uint32_t create_shader(Device *d, uint32_t p, uint32_t out, int ps) {
-    if (!p || !out) return D3DERR_INVALIDCALL;
-    wr32(out, 0);
-    const uint32_t *tok = G2H(p);
-    size_t n = d3d9_shader_length(tok, 1u << 20);
-    if (!n) return D3DERR_INVALIDCALL;
+const uint32_t *(*rt_shader_replace)(int ps, const uint32_t *tok, size_t n, size_t *out_n);
+static uint32_t create_shader_from(Device *d, const uint32_t *tok, size_t n, uint32_t out, int ps) {
     uint32_t ver = tok[0];
     if ((ver >> 16) != (ps ? 0xFFFFu : 0xFFFEu)) return D3DERR_INVALIDCALL;
     Shader *s = calloc(1, sizeof *s);
@@ -4872,6 +4873,16 @@ static uint32_t create_shader(Device *d, uint32_t p, uint32_t out, int ps) {
     obj_wrap(&s->o, ps ? &c_ps : &c_vs, d, shader_destroy);
     wr32(out, s->o.com.guest);
     return D3D_OK;
+}
+static uint32_t create_shader(Device *d, uint32_t p, uint32_t out, int ps) {
+    if (!p || !out) return D3DERR_INVALIDCALL;
+    wr32(out, 0);
+    const uint32_t *tok = G2H(p);
+    size_t n = d3d9_shader_length(tok, 1u << 20), rn = 0;
+    if (!n) return D3DERR_INVALIDCALL;
+    const uint32_t *r = rt_shader_replace ? rt_shader_replace(ps, tok, n, &rn) : NULL;
+    if (r && create_shader_from(d, r, rn, out, ps) == D3D_OK) return D3D_OK;
+    return create_shader_from(d, tok, n, out, ps);
 }
 METHOD(dev_CreateVertexShader) { DEVICE; return create_shader(d, M(1), M(2), 0); }
 METHOD(dev_SetVertexShader) {

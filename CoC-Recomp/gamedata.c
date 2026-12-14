@@ -280,6 +280,7 @@ static void rebuilt_weapons(int fd, Edits *x, off_t size, const char *file) {
     rt_log("[cheats] all weapons %s for %s", at ? "ready" : "skipped (the rebuilt script is different)", file);
 }
 static void file_opened(uint32_t handle, int fd, const char *path, int redirected) {
+    if (coc_lighting_on()) coc_lighting_file(path, redirected);
     int level = coc_cfg.weapons || coc_cfg.difficulty || coc_cfg.cinematics;
     const char *base = strrchr(path, '/');
     if (!base || base - path < 8 || strncasecmp(base - 8, "/Scripts", 8)) return;
@@ -349,7 +350,8 @@ void coc_fixes_init(void) {
     }
     settings_xml();
     modern_keys();
-    if (coc_cfg.weapons || coc_cfg.difficulty || coc_cfg.cinematics || coc_cfg.escape_time || coc_cfg.end_movie) {
+    coc_lighting_init();
+    if (coc_lighting_on() || coc_cfg.weapons || coc_cfg.difficulty || coc_cfg.cinematics || coc_cfg.escape_time || coc_cfg.end_movie) {
         rt_file_opened = file_opened;
         rt_file_read = file_read;
         rt_file_closed = file_closed;

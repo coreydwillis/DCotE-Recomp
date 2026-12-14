@@ -19,6 +19,11 @@ typedef struct CocCfg {
     int32_t cursor;                 // the size of the pointer in percent; 0: from the height of the screen
     int32_t xbox_brightness;
     int32_t fov;                    // percent
+    // graphics
+    int32_t glow;                   // the glow around lamps
+    int32_t xbox_lighting;          // the scenery and objects
+    int32_t character_lighting;     // 0: as xbox_lighting; 1: PC; 2: Xbox
+    int32_t character_specular;     // percent
     // accessibility
     int32_t sub_color;              // 0xRRGGBB; -1: the game's
     int32_t sub_size, sub_back;     // percent
@@ -45,6 +50,10 @@ extern const size_t coc_cfg_nkeys;
 
 // After rt_init and the settings: the fixes that change the game's data.
 void coc_fixes_init(void);
+// lighting.c
+int coc_lighting_on(void);
+void coc_lighting_init(void);
+void coc_lighting_file(const char *path, int redirected);
 
 // for the controller (pad.c)
 double coc_look_base(void);         // the game's own radians per (mouse count x look scale)
