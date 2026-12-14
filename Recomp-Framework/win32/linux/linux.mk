@@ -1,7 +1,9 @@
-# The win32 target on Linux. So far: the runtime without graphics, and a test that translates and runs a small Windows
+# The win32 target on Linux. So far: the runtime, and a test that translates and runs a small Windows
 # program. From this folder's parent: make -f linux/linux.mk test
 #
-# Needs clang, lld, pkg-config, SDL 3, FFmpeg's libraries, Capstone (capstone.mk), and MinGW for the test program.
+# Needs clang, lld, pkg-config, SDL 3, FFmpeg's libraries, Capstone (capstone.mk), MinGW for the test program, and DXVK's
+# build for Linux: DXVK is its folder, with include/dxvk and lib.
+DXVK   ?= ../../dxvk
 BUILD  ?= build
 CC      = clang
 MINGW  ?= i686-w64-mingw32-gcc
@@ -17,9 +19,9 @@ GEN_CFLAGS = -O2 -fPIC -nostdlibinc -Wno-unused-variable -Wno-unused-but-set-var
              -Wno-tautological-constant-out-of-range-compare -isystem gen_include -Iruntime
 LIBS    = $(shell pkg-config --libs $(PKGS)) -lm -ldl -lpthread
 
-RUNTIME = rt32 imports kernel32 crt user32 misc registry com32 dinput8 steam32 wmvcore xaudio2_9 fmodex dshow
+RUNTIME = rt32 imports kernel32 crt user32 misc registry com32 dinput8 steam32 wmvcore xaudio2_9 fmodex dshow d3dx9
 HOST    = host_sdl audio_sdl paths
-OBJ     = $(RUNTIME:%=$(OUT)/%.o) $(HOST:%=$(OUT)/%.o)
+OBJ     = $(RUNTIME:%=$(OUT)/%.o) $(HOST:%=$(OUT)/%.o) $(OUT)/d3d9_bridge.o
 
 all: $(OUT)/run
 $(OUT)/%.o: runtime/%.c $(wildcard runtime/*.h) linux/compat.h
@@ -28,12 +30,16 @@ $(OUT)/%.o: runtime/%.c $(wildcard runtime/*.h) linux/compat.h
 $(OUT)/%.o: linux/%.c $(wildcard runtime/*.h) linux/compat.h linux/include/AudioToolbox/AudioToolbox.h
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c $< -o $@
+$(OUT)/d3d9_bridge.o: runtime/d3d9_bridge.cpp linux/d3d9_linux.h $(wildcard runtime/*.h)
+	@mkdir -p $(@D)
+	$(CC)++ -std=c++17 $(CFLAGS) -Wno-missing-field-initializers -isystem $(DXVK)/include/dxvk -c $< -o $@
 $(OUT)/run.o: linux/tests/run.c $(wildcard runtime/*.h) linux/compat.h
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c $< -o $@
 # -rdynamic: the translated program finds the runtime's functions in this one
 $(OUT)/run: $(OBJ) $(OUT)/run.o
-	$(CC) -rdynamic -fuse-ld=lld $^ $(LIBS) -o $@
+	$(CC)++ -rdynamic -fuse-ld=lld $^ $(LIBS) -o $@
+	cp -L $(DXVK)/lib/libdxvk_d3d9.so.0 $(@D)/
 $(OUT)/provided.txt: $(OUT)/run
 	nm -g --defined-only $< | awk '$$3 ~ /^I_/ { print $$3 }' | sort > $@
 
@@ -50,7 +56,7 @@ $(OUT)/translate32: convert/translate32.c convert/translate32_main.c convert/tra
 $(OUT)/test/guest.exe: linux/tests/guest.c
 	@mkdir -p $(@D)/Data && printf 'hello' > $(@D)/Data/Hello.txt
 	$(MINGW) -O1 -msse2 -fno-builtin -fno-asynchronous-unwind-tables -fno-stack-protector -falign-functions=16 -nostdlib -s \
-	    -Wl,-e,_start,--disable-dynamicbase,--disable-reloc-section,--image-base,0x400000 $< -lkernel32 -luser32 -o $@
+	    -Wl,-e,_start,--disable-dynamicbase,--disable-reloc-section,--image-base,0x400000 $< -lkernel32 -luser32 -ld3d9 -o $@
 $(OUT)/test/game.so: $(OUT)/test/guest.exe $(OUT)/translate32 $(OUT)/provided.txt $(wildcard runtime/*.h)
 	rm -rf $(OUT)/test/gen && $(OUT)/translate32 $< $(OUT)/test/gen --provided $(OUT)/provided.txt
 	$(CC) $(GEN_CFLAGS) -shared -fuse-ld=lld $(OUT)/test/gen/*.c -o $@
