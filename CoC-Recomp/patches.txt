@@ -87,8 +87,8 @@
 53e2c5 { extern void I_coc_lean(CPU *); I_coc_lean(c); } PUSHL(0x53e2cau); F_616f70(c);
 # 0x54c140 (sub esp, 0x24: the look controller, each frame)
 54c140 { extern void I_coc_look(CPU *); I_coc_look(c); } R_esp = (uint32_t)(R_esp - 0x24u);
-# 0x54c221 (fmul [0x62e750]): the game's smoothing of the mouse
-54c221 { extern int coc_modern_mouse(void); ST(0) = ST(0) * (coc_modern_mouse() ? 1.0 : (double)rdf(0x62e750u)); }
+# 0x54c221 (fmul [0x62e750]: the frame time x 60)
+54c221 { extern double coc_look_time(double, double); ST(0) = coc_look_time(ST(0), (double)rdf(0x62e750u)); }
 # 0x4b5713, 0x4b5749 (up and down), 0x4b577f, 0x4b57b5 (left and right) (fmul [0x641804]): the mouse scale
 4b5713 { extern int coc_modern_mouse(void); extern float coc_look_mul(void); ST(0) = ST(0) * (double)(coc_modern_mouse() ? coc_look_mul() : rdf(0x641804u)); }
 4b5749 { extern int coc_modern_mouse(void); extern float coc_look_mul(void); ST(0) = ST(0) * (double)(coc_modern_mouse() ? coc_look_mul() : rdf(0x641804u)); }

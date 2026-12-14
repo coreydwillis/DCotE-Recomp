@@ -21,6 +21,9 @@
 #include "rt32.h"
 #include "enhance.h"
 #include "fixes.h"
+#include <sys/stat.h>
+#include <time.h>
+#include <math.h>
 #include <errno.h>
 #include <stddef.h>
 #include <string.h>
@@ -285,10 +288,47 @@ int coc_enh_read(RtEnh *e, char *problem, size_t n) {
     e->banding = 1;                      // reduced banding: always on
     return ok;
 }
+// The launcher can change the mouse while the game runs: the file is looked at once a second. Only the mouse settings
+// are taken, because most others count from the next start.
+static struct stat file_seen;
+static int file_changed(void) {
+    char p[1200]; struct stat st;
+    if (!cfg_path(p, sizeof p) || stat(p, &st) != 0) return 0;
+    int same = st.st_mtime == file_seen.st_mtime && st.st_ino == file_seen.st_ino && st.st_size == file_seen.st_size;
+    file_seen = st;
+    return !same;
+}
+static void log_mouse(void) {
+    rt_log("[enh] mouse: modern %d, sensitivity %d.%02d, %.4f degrees for each count", coc_cfg.modern_mouse,
+           coc_cfg.sensitivity / 100, coc_cfg.sensitivity % 100, (double)coc_look_mul() * coc_look_base() * 180.0 / M_PI);
+}
+static void follow_mouse(void) {
+    static time_t last;
+    static int logged;
+    time_t now = time(NULL);
+    if (now == last) return;
+    last = now;
+    if (!logged && coc_in_play()) { log_mouse(); logged = 1; }   // the game's own slider is known now
+    if (!file_changed()) return;
+    char p[1200], line[256];
+    FILE *f = cfg_path(p, sizeof p) ? fopen(p, "r") : NULL;
+    if (!f) return;
+    int modern = coc_cfg.modern_mouse, sens = coc_cfg.sensitivity, v;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, " modern_mouse=%d", &v) == 1 && (v == 0 || v == 1)) modern = v;
+        if (sscanf(line, " mouse_sensitivity=%d", &v) == 1 && v >= 10 && v <= 1000) sens = v;
+    }
+    fclose(f);
+    if (modern == coc_cfg.modern_mouse && sens == coc_cfg.sensitivity) return;
+    coc_cfg.modern_mouse = rt_enh->raw_mouse = saved.raw_mouse = modern;
+    coc_cfg.sensitivity = sens;
+    log_mouse();
+}
 static void cfg_load(void) {
     char problem[1400];
     coc_enh_read(rt_enh, problem, sizeof problem);   // its problems are logged; the values are the valid ones
     saved = *rt_enh;
+    file_changed();
 }
 
 static uint32_t calib_menu;              // the HDRCALIBRATION menu (guest address)
@@ -308,6 +348,7 @@ static void input_frame(void) {
         cfg_from_steps(rt_enh, &saved);
         cfg_save();
     }
+    follow_mouse();
     coc_pad_poll();
 }
 
