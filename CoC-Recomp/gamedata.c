@@ -20,13 +20,21 @@ extern void (*rt_file_read)(uint32_t handle, uint64_t offset, uint8_t *bytes, ui
 extern void (*rt_file_closed)(uint32_t handle);
 
 // ---- mod packs ----
-static char mods_dir[1100];
+static char mods_dir[1100], dub_dir[1200];
+static int file_in(const char *dir, const char *rel, char *out, size_t n) {
+    struct stat st;
+    int r = snprintf(out, n, "%s/%s", dir, rel);
+    if (r <= 0 || (size_t)r >= n) return 0;
+#ifdef __linux__
+    rt_fix_case(out, n);   // the game and the mod may write the name in another way
+#endif
+    return stat(out, &st) == 0 && S_ISREG(st.st_mode);
+}
 // rel: the path in the game folder, for example "Scripts/01_house.bat"
 static int overlay(const char *rel, char *out, size_t n) {
-    struct stat st;
     if (!mods_dir[0] || strstr(rel, "..")) return 0;
-    int r = snprintf(out, n, "%s/%s", mods_dir, rel);
-    return r > 0 && (size_t)r < n && stat(out, &st) == 0 && S_ISREG(st.st_mode);
+    // a mod's file comes before the Czech dub's, as on Windows
+    return file_in(mods_dir, rel, out, n) || (dub_dir[0] && !strncasecmp(rel, "Pc Sound/", 9) && file_in(dub_dir, rel, out, n));
 }
 
 static const struct { const char *name, *root; uint32_t start, range, lead; } xmls[] = {
@@ -344,7 +352,14 @@ void coc_fixes_init(void) {
     int r = snprintf(mods_dir, sizeof mods_dir, "%s/../mods", rt_game_dir);
     if (r <= 0 || (size_t)r >= sizeof mods_dir || stat(mods_dir, &st) || !S_ISDIR(st.st_mode)) mods_dir[0] = 0;
     if (mods_dir[0]) {
+        char imported[1300];
         rt_log("[mods] %s", mods_dir);
+        if (coc_cfg.czech) {
+            // the launcher puts the player's own copy there, and the marker last
+            snprintf(dub_dir, sizeof dub_dir, "%s/.VoicePacks/Czech", mods_dir);
+            if (!file_in(dub_dir, ".imported", imported, sizeof imported)) dub_dir[0] = 0;
+            rt_log("[mods] the Czech dub %s", dub_dir[0] ? "is on" : "is not there");
+        }
         import_xmls();
         rt_file_overlay = overlay;
     }
