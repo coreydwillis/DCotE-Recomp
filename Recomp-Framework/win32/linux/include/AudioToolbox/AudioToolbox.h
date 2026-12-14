@@ -18,7 +18,8 @@ typedef struct {
     UInt32 mFormatID, mFormatFlags, mBytesPerPacket, mFramesPerPacket, mBytesPerFrame, mChannelsPerFrame, mBitsPerChannel, mReserved;
 } AudioStreamBasicDescription;
 typedef struct { UInt32 mNumberChannels, mDataByteSize; void *mData; } AudioBuffer;
-typedef struct { UInt32 mNumberBuffers; AudioBuffer mBuffers[2]; } AudioBufferList;
+typedef struct { UInt32 mNumberBuffers; AudioBuffer mBuffers[6]; } AudioBufferList;
+typedef struct { UInt32 mChannelLayoutTag; } AudioChannelLayout;
 typedef struct { uint64_t mHostTime; } AudioTimeStamp;
 typedef UInt32 AudioUnitRenderActionFlags;
 typedef OSStatus (*AURenderCallback)(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *data);
@@ -26,7 +27,7 @@ typedef struct { AURenderCallback inputProc; void *inputProcRefCon; } AURenderCa
 typedef struct { Float32 mReferenceDistance, mMaxDistance, mMaxAttenuation; } MixerDistanceParams;
 
 enum { kAudioUnitType_Output = 1, kAudioUnitType_Mixer, kAudioUnitSubType_DefaultOutput = 1, kAudioUnitSubType_SpatialMixer, kAudioUnitManufacturer_Apple = 1 };
-enum { kAudioFormatLinearPCM = 1 };
+enum { kAudioFormatLinearPCM = 1, kAudioChannelLayoutTag_MPEG_5_1_A = 1 };   // the order of SDL
 enum { kAudioFormatFlagIsFloat = 1, kAudioFormatFlagIsSignedInteger = 4, kAudioFormatFlagIsPacked = 8, kAudioFormatFlagIsNonInterleaved = 32 };
 enum { kAudioUnitRenderAction_OutputIsSilence = 16 };
 enum { kAudioUnitScope_Global, kAudioUnitScope_Input, kAudioUnitScope_Output };
@@ -34,6 +35,7 @@ enum {
     kAudioUnitProperty_StreamFormat = 1, kAudioUnitProperty_ElementCount, kAudioUnitProperty_MaximumFramesPerSlice,
     kAudioUnitProperty_SetRenderCallback, kAudioUnitProperty_SpatialMixerOutputType, kAudioUnitProperty_SpatialMixerPersonalizedHRTFMode,
     kAudioUnitProperty_SpatialMixerSourceMode, kAudioUnitProperty_SpatializationAlgorithm, kAudioUnitProperty_SpatialMixerDistanceParams,
+    kAudioUnitProperty_AudioChannelLayout,
 };
 enum { kSpatialMixerParam_Azimuth, kSpatialMixerParam_Elevation, kSpatialMixerParam_Distance, kSpatialMixerParam_Gain, kSpatialMixerParam_Enable, kHALOutputParam_Volume };
 enum { kSpatialMixerSourceMode_Bypass = 1, kSpatialMixerSourceMode_PointSource, kSpatializationAlgorithm_UseOutputType = 1,

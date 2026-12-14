@@ -35,6 +35,7 @@ const CocCfgKey coc_cfg_keys[] = {
     KEY("controller_rumble", pad_rumble, 0, 1, 1),
     KEY("controller_analog_lean", pad_lean, 0, 1, 0),
     KEY("language", language, 0, 2, 0),
+    KEY("czech_voices", czech, 0, 1, 0),
     KEY("save_time_24h", time24, 0, 1, 1),
     KEY("skip_legal_video", legal_skip, 0, 1, 1),
     KEY("skip_intro_videos", intros, 0, INTRO_ALL, INTRO_RECOMMENDED),
