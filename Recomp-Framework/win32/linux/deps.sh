@@ -48,7 +48,7 @@ if [ ! -x "$out/llvm/bin/clang" ]; then
     get llvm.tar.zst 59e14234f145927f982b50627e8bafaf2fca50151b7d973d6a0b40796ddcfe9a \
         https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/LLVM-23.1.6-Linux-X64.tar.zst
     mkdir llvm "$work/release"
-    tar --zstd -xf llvm.tar.zst -C release --strip-components=1 --wildcards '*/bin/clang' '*/bin/clang-23' '*/bin/lld' '*/bin/ld.lld' '*/lib/clang/23/include/*'
+    tar -I 'zstd --long=31' -xf llvm.tar.zst -C release --strip-components=1 --wildcards '*/bin/clang' '*/bin/clang-23' '*/bin/lld' '*/bin/ld.lld' '*/lib/clang/23/include/*'
     mkdir -p "$out/llvm/bin" "$out/llvm/lib/clang/23"
     cp -L release/bin/clang "$out/llvm/bin/clang"
     cp -L release/bin/ld.lld "$out/llvm/bin/ld.lld"
