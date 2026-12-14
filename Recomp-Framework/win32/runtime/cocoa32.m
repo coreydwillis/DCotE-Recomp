@@ -1,12 +1,10 @@
 // The macOS host for win32 guests: AppKit owns the main thread, the guest's WinMain runs on a game thread.
 // Windows the guest creates become NSWindows whose content view is backed by a CAMetalLayer (presented by the
 // D3D9 layer). Keyboard and mouse events become WM_* messages and the key state GetAsyncKeyState reads.
-#import <GameController/GameController.h>
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
-#include "mouse_move.h"
 #include "rt32.h"
 #include "rt_enh.h"
 
@@ -122,46 +120,6 @@ static void input_schedule(uint32_t hwnd) {
     }
 }
 
-// ---- the movement of the mouse (mouse_move.h; main thread) ----
-// With raw mouse input the game gets the counts of the mouse from the GameController framework, as on Windows. A trackpad,
-// or a mouse that the framework does not report, gives the movement of the pointer.
-static struct { double x, y; int n; } moved[3];   // for the log: 0 pointer, 1 counts, 2 the unaccelerated field of the events
-static void give_movement(int counts, double dx, double dy) {
-    static MouseMove state;
-    static int logged;
-    int raw = rt_enh && rt_enh->raw_mouse == 1, ix, iy;
-    moved[counts].x += fabs(dx); moved[counts].y += fabs(dy); moved[counts].n++;
-    if (mouse_move(&state, counts, raw, dx, dy, (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000u), &ix, &iy)) {
-        __atomic_add_fetch(&rt_mouse_dx, ix, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&rt_mouse_dy, iy, __ATOMIC_RELAXED);
-    }
-    // the totals tell whether a wrong speed comes from the device
-    if (!counts && logged < 3 && moved[0].n == (logged == 0 ? 100 : logged == 1 ? 1000 : 10000)) {
-        logged++;
-        rt_log("[cocoa] mouse (raw input %s): pointer %.0f x %.0f in %d events, counts %.0f x %.0f in %d, unaccelerated %.0f x %.0f",
-               raw ? "on" : "off", moved[0].x, moved[0].y, moved[0].n, moved[1].x, moved[1].y, moved[1].n, moved[2].x, moved[2].y);
-    }
-}
-static int pointer_held;   // the pointer is detached and hidden; read by rt_cocoa_release_pointer on any thread
-static void use_mouse(GCMouse *m) {
-    NSString *name = m.vendorName ?: @"(no name)";
-    // the counts of a trackpad are far fewer than those of a mouse
-    BOOL trackpad = [name rangeOfString:@"trackpad" options:NSCaseInsensitiveSearch].location != NSNotFound;
-    rt_log("[cocoa] mouse connected: %s%s", name.UTF8String, trackpad ? " (the movement of the pointer is used)" : "");
-    if (trackpad) return;
-    m.handlerQueue = dispatch_get_main_queue();
-    m.mouseInput.mouseMovedHandler = ^(GCMouseInput *input, float dx, float dy) {
-        (void)input;
-        if (__atomic_load_n(&pointer_held, __ATOMIC_RELAXED)) give_movement(1, dx, -dy);   // up is positive
-    };
-}
-static void watch_mice(void) {
-    [NSEvent setMouseCoalescingEnabled:NO];   // each event is given: merged events can lose movement
-    [NSNotificationCenter.defaultCenter addObserverForName:GCMouseDidConnectNotification object:nil queue:NSOperationQueue.mainQueue
-                                                usingBlock:^(NSNotification *n) { use_mouse((GCMouse *)n.object); }];
-    for (GCMouse *m in GCMouse.mice) use_mouse(m);
-}
-
 @interface RtView : NSView
 @property uint32_t hwnd;
 @end
@@ -210,13 +168,29 @@ static void watch_mice(void) {
     rt_post_message(self.hwnd, msg, 0, (uint32_t)(rt_mouse_x & 0xFFFF) | ((uint32_t)rt_mouse_y << 16));
 }
 - (void)mouseMoved:(NSEvent *)e {
-    give_movement(0, e.deltaX, e.deltaY);
-    CGEventRef ce = e.CGEvent;
-    if (ce) {   // only for the log
-        moved[2].x += fabs(CGEventGetDoubleValueField(ce, kCGEventUnacceleratedPointerMovementX));
-        moved[2].y += fabs(CGEventGetDoubleValueField(ce, kCGEventUnacceleratedPointerMovementY));
-        moved[2].n++;
+    // trackpads report fractional movement: keep the remainder so that slow movement is not lost (main thread only)
+    static double fx, fy;
+    static int raw_logged, raw_missing_logged;
+    double mdx = e.deltaX, mdy = e.deltaY;
+    // raw mouse input (rt_enh.h): the movement of the mouse before the pointer acceleration of macOS. An event without
+    // a CGEvent gives no movement (the log tells it once).
+    CGEventRef ce = rt_enh && rt_enh->raw_mouse == 1 ? e.CGEvent : NULL;
+    if (rt_enh && rt_enh->raw_mouse == 1 && !ce) {
+        if (!raw_missing_logged) { rt_log("[cocoa] raw mouse input: a mouse event has no CGEvent; its movement is not given to the game"); raw_missing_logged = 1; }
+        mdx = mdy = 0.0;
+    } else if (ce) {
+        double rx = CGEventGetDoubleValueField(ce, kCGEventUnacceleratedPointerMovementX);
+        double ry = CGEventGetDoubleValueField(ce, kCGEventUnacceleratedPointerMovementY);
+        if (!raw_logged) {
+            rt_log("[cocoa] raw mouse input: first movement %.2f, %.2f (with pointer acceleration %.2f, %.2f)", rx, ry, mdx, mdy);
+            raw_logged = 1;
+        }
+        mdx = rx; mdy = ry;
     }
+    fx += mdx; fy += mdy;
+    int ix = (int)fx, iy = (int)fy;
+    fx -= ix; fy -= iy;
+    __atomic_add_fetch(&rt_mouse_dx, ix, __ATOMIC_RELAXED); __atomic_add_fetch(&rt_mouse_dy, iy, __ATOMIC_RELAXED);
     [self mouse:e msg:0x0200];
 }
 - (void)mouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
@@ -288,6 +262,7 @@ void rt_pause_point(void) {
 // DirectInput exclusive mouse (dinput8.c): while it is acquired, Windows hides the pointer and keeps it in the game's
 // window. Here the pointer is moved to the window's center, hidden and detached from the mouse, which then only
 // reports movement. A headless run never changes the user's pointer.
+static int pointer_held;   // the pointer is detached and hidden; read by rt_cocoa_release_pointer on any thread
 void rt_cocoa_mouse_capture(int on) {
     if (rt_headless) return;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -527,7 +502,6 @@ void rt_cocoa_run(void (*fn)(void)) {
         NSApp.mainMenu = bar;
         NSApp.windowsMenu = wmenu;
         if (!rt_headless) {
-            watch_mice();
             NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
             [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil
                         usingBlock:^(NSNotification *n) { post_activate_app(1); }];

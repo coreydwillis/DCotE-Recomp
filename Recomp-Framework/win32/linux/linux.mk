@@ -87,12 +87,12 @@ $(OUT)/test/audio: linux/tests/audio.c linux/audio_sdl.c $(HEADERS)
 $(OUT)/test/xml: linux/tests/xml.c $(GAME)/xmltext.h $(GAME)/fixes.h
 	@mkdir -p $(@D)
 	$(CC) -O1 -g -fsanitize=address,undefined -Wall -Wextra linux/tests/xml.c -o $@
-$(OUT)/test/mouse: linux/tests/mouse.c runtime/mouse_move.h
+$(OUT)/test/look: linux/tests/look.c $(GAME)/look.h
 	@mkdir -p $(@D)
-	$(CC) -O1 -g -fsanitize=address,undefined -Wall -Wextra linux/tests/mouse.c -o $@
-test: $(OUT)/run $(OUT)/test/guest.exe $(OUT)/test/audio $(OUT)/test/xml $(OUT)/test/mouse
+	$(CC) -O1 -Wall -Wextra linux/tests/look.c -lm -o $@
+test: $(OUT)/run $(OUT)/test/guest.exe $(OUT)/test/audio $(OUT)/test/xml $(OUT)/test/look
 	$(OUT)/test/xml
-	$(OUT)/test/mouse
+	$(OUT)/test/look
 	$(OUT)/test/audio
 	rm -f $(OUT)/test/results.txt
 	sh linux/conversion.sh $(OUT)/run $(OUT)/test/conversion $(LLVM_RESOURCE)
