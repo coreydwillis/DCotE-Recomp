@@ -784,7 +784,7 @@ static uint32_t from_file(CPU *c, uint32_t dev, const char *path, uint32_t w, ui
     if (!dev || !path || !out) return D3DERR_INVALIDCALL;
     wr32(out, 0);
     char host[1200];
-    FILE *f = fopen(rt_host_path(path, host, sizeof host), "rb");
+    FILE *f = fopen(rt_host_read_path(path, host, sizeof host), "rb");
     if (!f) { rt_log("[d3dx] can't open %s", path); return D3DXERR_INVALIDDATA; }
     fseeko(f, 0, SEEK_END);
     off_t sz = ftello(f);

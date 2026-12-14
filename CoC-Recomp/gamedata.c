@@ -178,23 +178,24 @@ static void settings_xml(void) {
     bonus_on = coc_cfg.bonus && black && w && *black == '1';
     if (coc_cfg.bonus && !bonus_on) rt_log("[cheats] bonus content skipped: the settings are different");
 
-    // the intro videos: <Video>name.xmv</Video>, and <VideoNoSkip> for the one that a key does not skip
+    // The intro videos, in a list for each language: <Video>name.xmv</Video>, and <VideoNoSkip> for one that a key does
+    // not skip. When all are skipped the game skips its list itself (coc_enh_skip_intro).
     static const struct { int bit; const char *name; } intros[] = {
-        {INTRO_LEGAL, "legal.xmv"}, {INTRO_BETH_LOGO, "beth_logo.xmv"}, {INTRO_HF_LOGO, "hf_logo.xmv"},
-        {INTRO_WARNING, "warning.xmv"}, {INTRO_COC_LOGO, "cocdcote_logo.xmv"}};
-    static const char *const tags[] = {"Video", "VideoNoSkip"};
+        {INTRO_LEGAL, "legal"}, {INTRO_BETH_LOGO, "beth_logo"}, {INTRO_HF_LOGO, "hf_logo"},
+        {INTRO_WARNING, "warning"}, {INTRO_COC_LOGO, "cocdcote_logo"}};
+    static const char *const tags[] = {"Video", "VideoNoSkip"}, *const languages[] = {"", "_french", "_german"};
+    if (coc_cfg.intros == INTRO_ALL) return;
     for (size_t i = 0; i < sizeof intros / sizeof intros[0]; i++)
-        for (int t = 0; t < 2; t++) {
-            char entry[96], with[96];
-            snprintf(entry, sizeof entry, "<%s>%s</%s>", tags[t], intros[i].name, tags[t]);
-            char *e = find_tag(s, end, entry);
-            if (!e) continue;
-            size_t n = strlen(entry);
-            if (coc_cfg.intros & intros[i].bit) { memset(e, ' ', n); rt_log("[fixes] intro video %s is skipped", intros[i].name); }
-            else if (t == 1 && coc_cfg.legal_skip) {
-                snprintf(with, sizeof with, "<Video>%s</Video>", intros[i].name);
-                memset(e, ' ', n);
-                memcpy(e, with, strlen(with));
+        for (int l = 0; l < 3; l++) for (int t = 0; t < 2; t++) {
+            char entry[96], with[96], *e = s;
+            int skip = (coc_cfg.intros & intros[i].bit) != 0;
+            if (!skip && !(t == 1 && coc_cfg.legal_skip)) continue;
+            snprintf(entry, sizeof entry, "<%s>%s%s.xmv</%s>", tags[t], intros[i].name, languages[l], tags[t]);
+            snprintf(with, sizeof with, "<Video>%s%s.xmv</Video>", intros[i].name, languages[l]);
+            while ((e = find_tag(e, end, entry))) {
+                memset(e, ' ', strlen(entry));
+                if (!skip) memcpy(e, with, strlen(with));
+                e += strlen(entry);
             }
         }
 }

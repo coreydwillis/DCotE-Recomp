@@ -155,6 +155,15 @@ void rt_registry_default(const char *key, const char *name, uint32_t type, const
     pthread_mutex_unlock(&reg_mu);
 }
 
+// game projects: a value that a setting of the game project gives
+void rt_registry_set(const char *key, const char *name, uint32_t type, const void *data, uint32_t size) {
+    pthread_mutex_lock(&reg_mu);
+    load();
+    const RegVal *v = find(key, name, 1);
+    if (!v || v->type != type || v->size != size || memcmp(v->data, data, size)) set_value(key, name, type, data, size);
+    pthread_mutex_unlock(&reg_mu);
+}
+
 // ---- advapi32 ----
 SHIM(advapi32_RegOpenKeyExA, 5) {
     pthread_mutex_lock(&reg_mu); load();
