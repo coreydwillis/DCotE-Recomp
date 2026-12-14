@@ -34,6 +34,7 @@ typedef struct CocCfg {
     int32_t pad, pad_look, pad_invert, pad_rumble, pad_lean;   // pad_look: degrees per second
     // game
     int32_t language;               // 0 English, 1 German, 2 French
+    int32_t czech;                  // 1: the voices of the Czech dub, from mods/.VoicePacks/Czech
     int32_t time24, legal_skip;
     int32_t intros;                 // INTRO_ bits of the videos to skip
     int32_t body_fade;              // seconds; -1: the game's own timing; 0: bodies stay
