@@ -8,7 +8,7 @@ APP_FILE  = DCoTE Recomp
 APP_DISPLAY = Call of Cthulhu: Dark Corners of the Earth
 APP_SHORT = Call of Cthulhu
 BUNDLE_ID = io.github.coreydwillis.DCoTERecomp
-GAME_SRC  = game.c enhance.c settings.c fixes.c bodies.c gamedata.c lighting.c glow.c pad.c
+GAME_SRC  = game.c enhance.c settings.c fixes.c bodies.c gamedata.c lighting.c glow.c pad.c multiplayer.c
 PATCHES   = patches.txt
 # the Direct3D 9 shaders of the game (make test-shaders)
 SHADER_DIR = ../Resources/PC/SHADERS
