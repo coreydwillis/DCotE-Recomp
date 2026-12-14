@@ -42,6 +42,7 @@ The steps to build are in [build.yml](.github/workflows/build.yml) for macOS and
 - **No game content** - Don't submit game files, the converted game code, or extracts from them, in pull requests or issues. File names, addresses, and short byte patterns are fine.
 - **Compatible licenses** - Only include code you wrote or code under a compatible license, and keep its notice. `Recomp-Framework` is MIT. `CoC-Recomp` and `MTSR` are Alyx-ML's work and have no license yet.
 - **Both systems** - Keep macOS and Linux the same where you can. Put code for one system behind `__APPLE__` or `__linux__`.
+- **Fixes for every system** - Check whether a fix for the game also applies to Windows, where it belongs in `src/asi` of the [launcher](https://github.com/coreydwillis/DCotE-Launcher). Fix them together and link the pull requests. If a fix is for one system only, say why in the pull request.
 - **Same settings as Windows** - A setting has the same range and default as in the Windows launcher. Add it to the launcher in a linked pull request.
 - **Documented patches** - In `CoC-Recomp/patches.txt`, say which instruction a patch replaces and why.
 - **Clear documentation** - Write short, plain sentences. Don't use em or en dashes.
