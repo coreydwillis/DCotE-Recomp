@@ -1,7 +1,8 @@
 // The headphone sound of linux/audio_sdl.c: a click on the right gets to the right ear first, and is louder and clearer there.
+// Also the speakers of 5.1 surround (runtime/surround.h).
 #include "rt32.h"
 #include <AudioToolbox/AudioToolbox.h>
-#include <math.h>
+#include "surround.h"
 
 void rt_log(const char *fmt, ...) { (void)fmt; }
 
@@ -19,6 +20,26 @@ static void hear(const float *s, int n, int *first, float *peak, float *sum) {
         if (fabsf(s[i]) > *peak) *peak = fabsf(s[i]);
         *sum += s[i];
     }
+}
+static int surround(void) {
+    const struct { float azimuth; int channel; } at[] = {{0, 2}, {-30, 0}, {30, 1}, {110, 5}, {-110, 4}};
+    float g[SURROUND];
+    int ok = 1;
+    for (int i = 0; i < 5; i++) {                                    // at a speaker: only that one
+        surround_gains(at[i].azimuth, 0, g);
+        for (int c = 0; c < SURROUND; c++) ok &= fabsf(g[c] - (c == at[i].channel)) < 0.01f;
+    }
+    for (int az = -180; az <= 180; az += 5) for (int el = -90; el <= 90; el += 15) {   // the same power everywhere, and no low frequencies
+        surround_gains((float)az, (float)el, g);
+        float power = 0;
+        for (int c = 0; c < SURROUND; c++) power += g[c] * g[c];
+        ok &= fabsf(power - 1) < 0.001f && g[3] == 0;
+        if (!el && az > 0 && az < 180) ok &= g[1] + g[5] > g[0] + g[4];                // on the right
+    }
+    surround_gains(180, 0, g);
+    ok &= g[0] + g[1] + g[2] < 0.001f && fabsf(g[4] - g[5]) < 0.01f;                   // behind
+    puts(ok ? "surround: passed" : "surround: FAILED");
+    return ok;
 }
 int main(void) {
     enum { N = 512 };
@@ -52,5 +73,5 @@ int main(void) {
     ok &= loud[3][0] < loud[0][0];                                                                // behind: duller
     for (int a = 0; a < 4; a++) for (int e = 0; e < 2; e++) ok &= fabsf(sum[a][e] - 0.7f) < 0.02f;   // low sounds are the same everywhere
     puts(ok ? "headphones: passed" : "headphones: FAILED");
-    return !ok;
+    return !(surround() && ok);
 }
