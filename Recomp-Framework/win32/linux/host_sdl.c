@@ -94,7 +94,8 @@ static uint64_t mono_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
 int rt_paused(void) { return __atomic_load_n(&paused_now, __ATOMIC_RELAXED); }
 uint64_t rt_clock_ns(void) { return mono_ns() - __atomic_load_n(&paused_total_ns, __ATOMIC_RELAXED); }
 void rt_pause_point(void) {
-    if (rt_headless || rt_cocoa_foreground()) return;
+    // only a game that had the foreground and lost it: some desktops open a window without giving it the focus
+    if (rt_headless || __atomic_load_n(&app_active_sent, __ATOMIC_RELAXED)) return;
     uint64_t t0 = mono_ns();
     __atomic_store_n(&paused_now, 1, __ATOMIC_RELAXED);
     rt_log("[sdl] the game is in the background: it is paused");
@@ -184,13 +185,13 @@ static void input_run(void) {
         }
 }
 
-typedef struct { uint32_t hwnd; const char *title; int w, h, on; SDL_Window *win; } Ask;
+typedef struct { uint32_t hwnd; const char *title; int w, h, on; SDL_Window *win; char why[300]; } Ask;
 static void SDLCALL create_main(void *p) {
     Ask *a = p;
     if (nwindows == 16) return;
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_VULKAN | (rt_headless ? SDL_WINDOW_HIDDEN : 0);
     a->win = SDL_CreateWindow(a->title ? a->title : "", a->w, a->h, flags);
-    if (!a->win) { rt_log("[sdl] no window: %s", SDL_GetError()); return; }
+    if (!a->win) { snprintf(a->why, sizeof a->why, "%s", SDL_GetError()); return; }   // SDL keeps it for this thread only
     windows[nwindows++] = (Window){a->hwnd, a->win, a->w, a->h};
     if (rt_headless) {
         __atomic_store_n(&app_active_sent, 1, __ATOMIC_RELAXED);
@@ -200,8 +201,11 @@ static void SDLCALL create_main(void *p) {
     input_schedule(a->hwnd);
 }
 void *rt_cocoa_create_window(uint32_t hwnd, const char *title, int w, int h) {
-    Ask a = {hwnd, title, w, h, 0, NULL};
-    if (!SDL_RunOnMainThread(create_main, &a, true) || !a.win) rt_fatal("The game's window can't be opened: %s", SDL_GetError());
+    Ask a = {.hwnd = hwnd, .title = title, .w = w, .h = h};
+    SDL_RunOnMainThread(create_main, &a, true);
+    if (!a.win && strcasestr(a.why, "vulkan"))
+        rt_fatal("The game needs a graphics driver with Vulkan 1.3 or newer (%s). Update the system and its graphics drivers, then try again.", a.why);
+    if (!a.win) rt_fatal("The game's window can't be opened: %s", a.why);
     return a.win;
 }
 static void SDLCALL size_main(void *p) {
@@ -246,7 +250,17 @@ static void SDLCALL screen_main(void *p) {
     const SDL_DisplayMode *m = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
     if (m) { a->w = (int)(m->w * m->pixel_density); a->h = (int)(m->h * m->pixel_density); }
 }
+// The window system, on the main thread. game.c asks for the size of the screen before rt_cocoa_run.
+static void video_start(void) {
+    if (SDL_WasInit(SDL_INIT_VIDEO)) return;
+    if (rt_headless) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,offscreen,dummy");
+    SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
+    SDL_SetAppMetadata(rt_game.name, NULL, NULL);
+    if (!SDL_Init(SDL_INIT_VIDEO)) rt_fatal("The window system can't be used: %s", SDL_GetError());
+}
+static int running;
 void rt_cocoa_screen_size(int *w, int *h) {
+    if (!__atomic_load_n(&running, __ATOMIC_ACQUIRE)) video_start();
     Ask a = {.w = 1920, .h = 1080};
     SDL_RunOnMainThread(screen_main, &a, true);
     *w = a.w; *h = a.h;
@@ -256,9 +270,10 @@ void rt_cocoa_screen_size(int *w, int *h) {
 typedef struct { const char *title, *text; int shown; } Alert;
 static void SDLCALL alert_main(void *p) {
     Alert *a = p;
+    // a window that covers the screen would hide the message
+    for (int i = 0; i < nwindows; i++) SDL_HideWindow(windows[i].win);
     a->shown = SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, a->title, a->text, NULL);
 }
-static int running;
 int rt_host_alert(const char *title, const char *text) {
     Alert a = {title, text, 0};
     if (__atomic_load_n(&running, __ATOMIC_ACQUIRE)) SDL_RunOnMainThread(alert_main, &a, true);
@@ -294,10 +309,7 @@ static void event(const SDL_Event *e) {
 static void (*game_main)(void);
 static void *game_thread(void *p) { (void)p; game_main(); return NULL; }
 void rt_cocoa_run(void (*fn)(void)) {
-    if (rt_headless) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,offscreen,dummy");
-    SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
-    SDL_SetAppMetadata(rt_game.name, NULL, NULL);
-    if (!SDL_Init(SDL_INIT_VIDEO)) rt_fatal("The window system can't be used: %s", SDL_GetError());
+    video_start();
     __atomic_store_n(&running, 1, __ATOMIC_RELEASE);
     game_main = fn;
     pthread_t t; pthread_attr_t a;

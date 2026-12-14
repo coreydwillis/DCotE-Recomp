@@ -31,9 +31,19 @@ void rt_registry_default(const char *key, const char *name, uint32_t type, const
 void rt_cocoa_screen_size(int *w, int *h);   // cocoa32.m: the main screen in points
 void coc_enh_init(void);                     // enhance.c: the enhancement settings (rt_enh.h)
 
+// the names of a copy from another system can have other capital letters
+static void fix_case(char *path, size_t n) {
+#ifdef __linux__
+    rt_fix_case(path, n);
+#else
+    (void)path; (void)n;
+#endif
+}
+
 static int is_game_dir(const char *dir) {
     char p[2048];
     snprintf(p, sizeof p, "%s/Engine/CoCMainWin32.exe", dir);
+    fix_case(p, sizeof p);
     return access(p, R_OK) == 0;
 }
 
@@ -72,6 +82,7 @@ static int game_problem(const char *dir, char *why, size_t n) {
     char p[2048], hex[65];
     int r = snprintf(p, sizeof p, "%s/Engine/CoCMainWin32.exe", dir);
     if (r <= 0 || (size_t)r >= sizeof p) { snprintf(why, n, "The folder path is too long."); return 0; }
+    fix_case(p, sizeof p);
     if (access(p, R_OK) != 0) {
         char inner[2048];
         r = snprintf(inner, sizeof inner, "%s/CoCMainWin32.exe", dir);
@@ -172,7 +183,7 @@ static int prepare(const char *dir) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     int r = snprintf(exe, sizeof exe, "%s/Engine/%s", dir, rt_game.exe);
     if (r <= 0 || (size_t)r >= sizeof exe) snprintf(why, sizeof why, "the game folder path is too long");
-    else if (game_problem(dir, why, sizeof why) && ensure_game_code(exe, prepare_progress, NULL, NULL, why, sizeof why)) {
+    else if (fix_case(exe, sizeof exe), game_problem(dir, why, sizeof why) && ensure_game_code(exe, prepare_progress, NULL, NULL, why, sizeof why)) {
         puts("ready");
         return 0;
     }
@@ -237,12 +248,14 @@ int main(int argc, char **argv) {
     char root[1024];
     if (!realpath(game, root)) return start_error("%s: %s", game, strerror(errno));
     snprintf(rt_game_dir, sizeof rt_game_dir, "%s/Engine", root);
+    fix_case(rt_game_dir, sizeof rt_game_dir);
     if (chdir(rt_game_dir) != 0) return start_error("can't enter %s: %s", rt_game_dir, strerror(errno));
 
     // the supported executable only: the runtime loads it from the game folder
     char image[2048], hex[65];
     int r = snprintf(image, sizeof image, "%s/%s", rt_game_dir, rt_game.exe);
     if (r <= 0 || (size_t)r >= sizeof image) return start_error("the game folder path is too long");
+    fix_case(image, sizeof image);
     if (!sha256_file(image, hex)) return start_error("can't read %s: %s", image, strerror(errno));
     if (strcmp(hex, EXE_SHA256) != 0) {
         return start_error("Unsupported CoCMainWin32.exe (SHA-256 %s). This build supports only the GOG release "
@@ -275,6 +288,9 @@ int main(int argc, char **argv) {
     rt_cocoa_screen_size(&sw, &sh);
     if (sw <= 0 || sh <= 0) return start_error("can't read the main display's size");
     if (coc_cfg.width >= 640 && coc_cfg.height >= 480) { sw = coc_cfg.width; sh = coc_cfg.height; }
+#ifndef __APPLE__
+    rt_options.width = sw; rt_options.height = sh;   // in the list of display modes, also when it isn't a common size
+#endif
     const uint32_t size[2] = {(uint32_t)sw, (uint32_t)sh};
     rt_registry_set(key, "ScreenWidth", 4 /* REG_DWORD */, &size[0], 4);
     rt_registry_set(key, "ScreenHeight", 4, &size[1], 4);
