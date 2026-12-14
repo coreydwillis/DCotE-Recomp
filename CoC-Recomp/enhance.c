@@ -67,6 +67,7 @@ extern void (*rt_dinput_poll_hook)(void);   // dinput8.c
 enum { T_TITLE, T_GAME, T_2X, T_AO, T_OFF, T_LOW, T_MEDIUM, T_HIGH, T_ON,
        T_TONEMAP, T_HDR, T_CONTACT, T_SKIP, T_BLOOM, T_SHADOWS, T_SUBS, T_RECOMMENDED, T_ALL,
        T_CALIB, T_PEAK, T_PAPER, T_FOV, T_SANITY, T_S75, T_S50, T_S25, T_AA, T_HRTF, T_RAWMOUSE, T_GI, T_GRAIN,
+       T_MSAA2, T_MSAA4, T_MSAA8,
        T_AA_NATIVE, T_AA_QUALITY, T_AA_BALANCED, T_AA_PERF, T_TSR_NATIVE, T_TSR_QUALITY, T_TSR_BALANCED, T_TSR_PERF,
        T_NITS0, T_NITS_END = T_NITS0 + RT_ENH_HDR_PEAKS - 1,     // the values of RT_ENH_HDR_PEAK_NITS
        T_BRI0, T_BRI_END = T_BRI0 + RT_ENH_HDR_PAPERS - 1,       // the values of RT_ENH_HDR_PAPER_NITS
@@ -82,7 +83,12 @@ static const char *const txt[T_COUNT] = {
     [T_CALIB] = "HDR Calibration", [T_PEAK] = "Max Brightness (HDR)", [T_PAPER] = "Brightness (HDR)",
     [T_FOV] = "Field of View", 
     [T_SANITY] = "View Distortion", [T_S75] = "75%", [T_S50] = "50%", [T_S25] = "25%",
-    [T_AA] = "Anti-Aliasing", [T_HRTF] = "Headphone Audio (HRTF)", [T_RAWMOUSE] = "Modern Mouse",
+#ifdef __APPLE__
+    [T_AA] = "Anti-Aliasing",
+#else
+    [T_AA] = "Anti-Aliasing (restart)",
+#endif
+    [T_MSAA2] = "2x MSAA", [T_MSAA4] = "4x MSAA", [T_MSAA8] = "8x MSAA", [T_HRTF] = "Headphone Audio (HRTF)", [T_RAWMOUSE] = "Modern Mouse",
     [T_GI] = "Global Illumination (RTGI)", [T_GRAIN] = "Film Grain",
     // Anti-Aliasing: MetalFX or MTSR, anti-aliasing at the size of the screen, or upscaling from 1/1.5, 1/1.7 or 1/2 of it
     [T_AA_NATIVE] = "MetalFX Native", [T_AA_QUALITY] = "MetalFX Quality (1.5x)", [T_AA_BALANCED] = "MetalFX Balanced (1.7x)",
@@ -130,7 +136,11 @@ const CocEnhKey coc_enh_keys[] = {
     {"sharp_character_shadows", offsetof(RtEnh, shadows), 1, 0},
     {"hdr_max_brightness", offsetof(RtEnh, hdr_peak), RT_ENH_HDR_PEAKS - 1, RT_ENH_HDR_DEFAULT},   // 0: 1000 nits
     {"hdr_brightness", offsetof(RtEnh, hdr_paper), RT_ENH_HDR_PAPERS - 1, RT_ENH_HDR_DEFAULT},     // 0: 300 nits
+#ifdef __APPLE__
     {"anti_aliasing", offsetof(RtEnh, aa), RT_ENH_AA_MAX, 0},   // MetalFX 1: native, 2 .. 4: upscaling; MTSR 5 .. 8
+#else
+    {"anti_aliasing", offsetof(RtEnh, aa), 3, 0},   // MSAA 1: 2x, 2: 4x, 3: 8x, from the next start (game.c)
+#endif
     {"headphone_audio", offsetof(RtEnh, hrtf), 1, 0},
     {"global_illumination", offsetof(RtEnh, gi), 3, 0},
     {"film_grain", offsetof(RtEnh, grain), 1, 0},   // 0: the game's film grain; 1: off
@@ -436,15 +446,20 @@ void coc_enh_sub_show(CPU *c, uint32_t subtitles) {
     if (rt_verbose) rt_log("[enh] subtitle layout again: size %d%%", sub_laid_out);
 }
 
-static uint32_t menu_name, calib_name;   // "ENHANCEDOPTIONS" and "HDRCALIBRATION" in guest memory
+static uint32_t menu_name;               // "ENHANCEDOPTIONS" in guest memory
+#ifdef __APPLE__
+static uint32_t calib_name;              // "HDRCALIBRATION"
+#endif
 static uint32_t name_guest(void) {
     if (!menu_name && !(menu_name = gstrdup("ENHANCEDOPTIONS"))) rt_fatal("[enh] out of guest memory for the menu name");
     return menu_name;
 }
+#ifdef __APPLE__
 static uint32_t calib_name_guest(void) {
     if (!calib_name && !(calib_name = gstrdup("HDRCALIBRATION"))) rt_fatal("[enh] out of guest memory for the menu name");
     return calib_name;
 }
+#endif
 
 // patches at 0x411a1f (OPTIONS) and 0x410be6 (INGAMEOPTIONS): links to the Enhancements menu and to the HDR
 // Calibration menu after the Sound link
@@ -453,13 +468,20 @@ void coc_enh_add_link(CPU *c, uint32_t menu) {
     if (!ctl) rt_fatal("[enh] the menu system did not add the Enhancements link");
     CALL(G_CTL_LABEL, ctl, TXT_BASE + T_TITLE);
     CALL(G_CTL_LINK, ctl, 1, name_guest(), 0);
+#ifdef __APPLE__
     ctl = CALL(G_MENU_ADD, menu, S_TEXTOPTION);
     if (!ctl) rt_fatal("[enh] the menu system did not add the HDR Calibration link");
     CALL(G_CTL_LABEL, ctl, TXT_BASE + T_CALIB);
     CALL(G_CTL_LINK, ctl, 1, calib_name_guest(), 0);
+#endif
 }
 
-#define ENH_SETTINGS 14                  // the settings in the Enhancements menu (coc_enh_build_menu)
+// the settings in the Enhancements menu (coc_enh_build_menu). On Linux, the effects of d3d9_enhance.m aren't there
+#ifdef __APPLE__
+#define ENH_SETTINGS 14
+#else
+#define ENH_SETTINGS 7
+#endif
 static void add_enum(CPU *c, uint32_t menu, int label, const int *values, int nvalues, size_t key) {
     uint32_t ctl = CALL(G_MENU_ADD, menu, S_TEXTOPTIONENUM);
     if (!ctl) rt_fatal("[enh] the menu system did not add an Enhancements control");
@@ -558,10 +580,15 @@ void coc_enh_build_menu(CPU *c) {
     add_enum(c, menu, T_FOV, fovs, 12, K_FOV);
     add_enum(c, menu, T_SANITY, (const int[]){T_GAME, T_S75, T_S50, T_S25, T_OFF}, 5, K_SANITY);
     add_enum(c, menu, T_GRAIN, (const int[]){T_GAME, T_OFF}, 2, K_GRAIN);
+#ifdef __APPLE__
     add_enum(c, menu, T_AA, (const int[]){T_OFF, T_AA_NATIVE, T_AA_QUALITY, T_AA_BALANCED, T_AA_PERF,
                                           T_TSR_NATIVE, T_TSR_QUALITY, T_TSR_BALANCED, T_TSR_PERF}, 9, K_AA);
+#else
+    add_enum(c, menu, T_AA, (const int[]){T_OFF, T_MSAA2, T_MSAA4, T_MSAA8}, 4, K_AA);
+#endif
     add_enum(c, menu, T_HRTF, (const int[]){T_OFF, T_ON}, 2, K_HRTF);
     add_enum(c, menu, T_RAWMOUSE, (const int[]){T_OFF, T_ON}, 2, K_RAWMOUSE);
+#ifdef __APPLE__
     add_enum(c, menu, T_GI, (const int[]){T_OFF, T_LOW, T_MEDIUM, T_HIGH}, 4, K_GI);
     add_enum(c, menu, T_AO, (const int[]){T_OFF, T_LOW, T_MEDIUM, T_HIGH}, 4, K_AO);
     add_enum(c, menu, T_TONEMAP, (const int[]){T_OFF, T_ON}, 2, K_TONEMAP);
@@ -569,10 +596,12 @@ void coc_enh_build_menu(CPU *c) {
     add_enum(c, menu, T_CONTACT, (const int[]){T_OFF, T_ON}, 2, K_CONTACT);
     add_enum(c, menu, T_BLOOM, (const int[]){T_OFF, T_LOW, T_MEDIUM, T_HIGH}, 4, K_BLOOM);
     add_enum(c, menu, T_SHADOWS, (const int[]){T_OFF, T_ON}, 2, K_SHADOWS);
+#endif
     add_enum(c, menu, T_SKIP, (const int[]){T_OFF, T_RECOMMENDED, T_ALL}, 3, K_SKIP);
     menu_register(c, name_guest(), menu);
     rt_log("[enh] menu ENHANCEDOPTIONS registered (%d settings)", ENH_SETTINGS);
 
+#ifdef __APPLE__
     // the HDR calibration: two settings and the Back row near the top of the screen; the runtime draws the test
     // image below them (from 0.6 to 0.84 of the screen height) while the menu is on the screen
     menu = menu_new(c, T_CALIB, S_OPTIONS, 3, 0.2f);
@@ -584,4 +613,5 @@ void coc_enh_build_menu(CPU *c) {
     menu_register(c, calib_name_guest(), menu);
     calib_menu = menu;
     rt_log("[enh] menu HDRCALIBRATION registered (2 settings)");
+#endif
 }
