@@ -1,30 +1,27 @@
-// Gamepad input through SDL3 (Options > Enhancements > Gamepad).
+// Controller input through SDL3, with the layout of the Windows version of the Dark Corners of the Earth Launcher.
 //
-// The PC version of the game reads only the keyboard and the mouse (DirectInput). This file reads the first
-// connected SDL3 gamepad and gives the game the keys and mouse buttons that the player's own key configuration
-// (Options/Configuration.Data, written by the game's Key Configuration menu) binds to each action. The right stick
-// moves the mouse (looking, and the cursor in menus). Menus also get the arrow keys, Return and Escape.
+// The PC version of the game reads only the keyboard and the mouse (DirectInput). This file reads the first connected
+// controller and gives the game the keys and mouse buttons that the player's own key configuration has for each action.
 //
-//   Left stick      Forwards, Backwards, Strafe Left, Strafe Right (and the arrow keys)
-//   Right stick     mouse movement
-//   A (south)       Jump (and Return)          B (east)        Crouch
-//   X (west)        Action                     Y (north)       Reload
-//   Left shoulder   Lean Left                  Right shoulder  Lean Right
-//   Left trigger    Aim                        Right trigger   Fire
-//   Left stick      Sneak                      Right stick     Look Strafe
-//   D-pad up        Quick Heal (and Up)        D-pad down      Hide/Show Weapon (and Down)
-//   D-pad left      previous weapon slot (and Left)            D-pad right     next weapon slot (and Right)
-//   Back            Inventory                  Start           Escape (pause menu, back in menus)
-//   Misc (share)    Skip Scene
+//   Left stick      walk, with the speed of the tilt   Right stick     look around
+//   A (south)       Jump                               B (east)        Sneak
+//   X (west)        Reload                             Y (north)       Action
+//   Left shoulder   Quick Heal                         Right shoulder  next weapon
+//   Left trigger    Aim                                Right trigger   Fire
+//   Left stick      analog lean on and off (option)    Right stick     Crouch
+//   D-pad           Holster, Lean Left, Lean Right     Back            Inventory
+//   Start           Escape (pause menu, back in menus)
+// The actions are those of pad_buttons below. In menus the sticks move the pointer, the D-pad gives the arrow keys, and
+// A is Return after the D-pad and a click after the pointer.
 //
-// Configuration.Data: a 0x16a-byte header (its first 32-bit value is the file size), then 17-byte records
-// {u32 action, u8 keyboard, u32 code, u32 flags, u32 name}: code is a DirectInput key (DIK) for keyboard records,
-// and 6, 7, 8 for the left, right and middle mouse buttons otherwise. The action numbers and their names come from
-// the Key Configuration menu's table in CoCMainWin32.exe (0x62ce48).
+// Key configuration: Options/Configuration.Data of the game (a 0x16a-byte header, its first 32-bit value is the file
+// size), or the game's default table (0x642298) before the file exists. Both have 17-byte records {u32 action, u8 device,
+// u32 code, u32 flags, u32 name}: device 1 is the keyboard and code a DirectInput key (DIK); device 0 is the mouse and
+// code 6 to 9 a button, 2 the wheel down, 5 the wheel up. name is the number of the action's text.
 #include "rt32.h"
 #include "rt_enh.h"
+#include "fixes.h"
 #include <SDL3/SDL.h>
-#include <errno.h>
 #include <math.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -32,110 +29,112 @@
 
 void rt_dinput_pad_key(uint8_t dik, int down);              // dinput8.c
 void rt_dinput_pad_mouse(int dx, int dy, int buttons);
+void rt_dinput_pad_wheel(int dz);
 
-enum { A_FORWARD = 0, A_BACK = 1, A_LEFT = 2, A_RIGHT = 3, A_ACTION = 4, A_HIDEWEAPON = 7, A_CROUCH = 9, A_JUMP = 10,
-       A_AIM = 12, A_FIRE = 14, A_RELOAD = 16, A_INVENTORY = 17, A_HEAL = 18, A_SKIP = 19, A_SNEAK = 20,
-       A_LEANLEFT = 21, A_LEANRIGHT = 22, A_LOOKSTRAFE = 23, A_SLOT1 = 25, NSLOTS = 8, NACTIONS = 64 };
+enum { T_FWD = 400, T_BACK = 401, T_LEFT = 402, T_RIGHT = 403, T_AIM = 411, T_FIRE = 413, T_LEANL = 416, T_LEANR = 417,
+       T_INVENTORY = 586, MAX_TEXT = 640 };
 #define DIK_ESCAPE 0x01
 #define DIK_RETURN 0x1C
 #define DIK_UP     0xC8
 #define DIK_LEFT   0xCB
 #define DIK_RIGHT  0xCD
 #define DIK_DOWN   0xD0
+#define DEADZONE   0.24
+#define CURVE      2.0
+#define SNAP       0.27          // straight ahead or sideways within 15 degrees
+#define POLL_NS    4000000       // at most one update for each 4 ms
 
-#define STICK_DEAD   0.20f    // radial dead zone of the right stick (fraction of the full range)
-#define MOVE_ON      0.40f    // left stick: a direction key is held beyond this deflection
-#define TRIGGER_ON   0.30f
-#define LOOK_SPEED   1400.0f  // mouse counts per second at full deflection (the response is quadratic)
-#define POLL_NS      4000000  // at most one gamepad update per 4 ms
+static const struct { SDL_GamepadButton button; int text; } pad_buttons[] = {
+    {SDL_GAMEPAD_BUTTON_SOUTH, 418}, {SDL_GAMEPAD_BUTTON_EAST, 410}, {SDL_GAMEPAD_BUTTON_WEST, 424}, {SDL_GAMEPAD_BUTTON_NORTH, 408},
+    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, 585}, {SDL_GAMEPAD_BUTTON_BACK, T_INVENTORY}, {SDL_GAMEPAD_BUTTON_RIGHT_STICK, 526},
+    {SDL_GAMEPAD_BUTTON_DPAD_UP, 566}, {SDL_GAMEPAD_BUTTON_DPAD_DOWN, 605}, {SDL_GAMEPAD_BUTTON_DPAD_LEFT, T_LEANL},
+    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, T_LEANR},
+};
+static const int weapon_texts[8] = {600, 601, 599, 597, 598, 603, 602, 604};   // the slots 1 to 8
 
-static struct { int bound; int keyboard; uint32_t code; } bind[NACTIONS];
-static int binds_loaded;
+static struct { uint8_t set, dev; uint32_t code; } binds[MAX_TEXT];
+static int binds_from = -1;      // 0: the game's table, 1: the player's file
 static struct timespec binds_mtime;
 static int sdl_state;            // 0 not started, 1 running, -1 SDL_Init failed
 static SDL_Gamepad *pad;
-static uint8_t held[256];        // keys this file holds down
-static int held_buttons;
-static int slot;                 // the weapon slot of the D-pad (0 .. NSLOTS - 1)
-static int dpad_prev[2];
-static float frac_x, frac_y;
+static uint8_t keys[256], held[256];
+static int buttons, held_buttons;
+static uint32_t now_buttons, prev_buttons;
+static double move_x, move_y;
+static int lean_mode, menu_keys, weapon_slot, pulse_text, view_inventory;
+static uint32_t pulse_until, view_pressed, menu_dpad, menu_pulse_end, menu_next_pulse, rumble_ms;
+static uint16_t rumble_low, rumble_high;
 static uint64_t last_ns, last_detect_ns, last_binds_ns;
 
-static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
-
-static void binds_path(char *p, size_t n) { snprintf(p, n, "%s/Bethesda/Call of Cthulhu/Options/Configuration.Data", rt_data_dir); }
-
-// the key bindings of the game's Configuration.Data (again when the file changed)
+static void add_binds(const uint8_t *r, size_t n) {
+    memset(binds, 0, sizeof binds);
+    for (; n >= 17; r += 17, n -= 17) {
+        uint32_t text, code;
+        memcpy(&code, r + 5, 4);
+        memcpy(&text, r + 13, 4);
+        if (text >= MAX_TEXT || binds[text].set || !code || code > 0xFF) continue;   // the first record is the primary key
+        binds[text].set = 1;
+        binds[text].dev = r[4];
+        binds[text].code = code;
+    }
+}
 static void binds_load(void) {
     char p[1200];
-    binds_path(p, sizeof p);
     struct stat st;
-    if (stat(p, &st) != 0) {
-        if (binds_loaded != -1) rt_log("[pad] %s: %s; the gamepad gives no game actions until the game saves its key configuration", p, strerror(errno));
-        binds_loaded = -1;
-        return;
-    }
-    if (binds_loaded == 1 && st.st_mtimespec.tv_sec == binds_mtime.tv_sec && st.st_mtimespec.tv_nsec == binds_mtime.tv_nsec) return;
-    uint8_t b[4096];
-    FILE *f = fopen(p, "rb");
-    size_t n = f ? fread(b, 1, sizeof b, f) : 0;
-    if (f) fclose(f);
-    uint32_t size = 0;
-    if (n >= 4) memcpy(&size, b, 4);
-    if (!f || n < 0x16a || n == sizeof b || size != n || (n - 0x16a) % 17) {
-        rt_log("[pad] %s is not a key configuration of this game (%zu bytes); the gamepad gives no game actions", p, n);
-        memset(bind, 0, sizeof bind);
-        binds_loaded = -1;
-        return;
-    }
-    memset(bind, 0, sizeof bind);
-    for (size_t o = 0x16a; o + 17 <= n; o += 17) {
-        uint32_t a, code; memcpy(&a, b + o, 4); memcpy(&code, b + o + 5, 4);
-        int kb = b[o + 4] != 0;
-        if (a >= NACTIONS || bind[a].bound) continue;   // the first record of an action is its primary binding
-        if ((kb && (code == 0 || code > 0xFF)) || (!kb && (code < 6 || code > 8))) {
-            rt_log("[pad] action %u: binding (keyboard %d, code 0x%x) is not a key or mouse button the gamepad can give", a, kb, code);
-            continue;
-        }
-        bind[a].bound = 1; bind[a].keyboard = kb; bind[a].code = code;
-    }
-    binds_mtime = st.st_mtimespec;
-    binds_loaded = 1;
-    if (rt_verbose) {
-        static const struct { int a; const char *name; } names[] = {
-            {A_FORWARD, "Forwards"}, {A_BACK, "Backwards"}, {A_LEFT, "Strafe Left"}, {A_RIGHT, "Strafe Right"},
-            {A_CROUCH, "Crouch"}, {A_JUMP, "Jump"}, {A_SNEAK, "Sneak"}, {A_LEANLEFT, "Lean Left"}, {A_LEANRIGHT, "Lean Right"},
-            {A_LOOKSTRAFE, "Look Strafe"}, {A_ACTION, "Action"}, {A_INVENTORY, "Inventory"}, {A_HEAL, "Quick Heal"},
-            {A_SKIP, "Skip Scene"}, {A_AIM, "Aim"}, {A_FIRE, "Fire"}, {A_RELOAD, "Reload"}, {A_HIDEWEAPON, "Hide/Show Weapon"}};
-        for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
-            int a = names[i].a;
-            if (bind[a].bound) rt_log("[pad] %s: %s 0x%x", names[i].name, bind[a].keyboard ? "key" : "mouse", bind[a].code);
-            else rt_log("[pad] %s: not bound", names[i].name);
+    snprintf(p, sizeof p, "%s/Bethesda/Call of Cthulhu/Options/Configuration.Data", rt_data_dir);
+    int there = stat(p, &st) == 0;
+    if (there && binds_from == 1 && st.st_mtimespec.tv_sec == binds_mtime.tv_sec && st.st_mtimespec.tv_nsec == binds_mtime.tv_nsec) return;
+    if (there) {
+        uint8_t b[4096];
+        uint32_t size = 0;
+        FILE *f = fopen(p, "rb");
+        size_t n = f ? fread(b, 1, sizeof b, f) : 0;
+        if (f) fclose(f);
+        if (n >= 4) memcpy(&size, b, 4);
+        if (n >= 0x16a && n < sizeof b && size == n && (n - 0x16a) % 17 == 0) {
+            add_binds(b + 0x16a, n - 0x16a);
+            binds_mtime = st.st_mtimespec;
+            binds_from = 1;
+            rt_log("[pad] the keys of %s", p);
+            return;
         }
     }
+    if (binds_from >= 0) return;
+    add_binds(G2H(0x642298u), 29 * 17);
+    binds_from = 0;
+    rt_log("[pad] the game's default keys");
 }
 
-static void want_action(uint8_t *keys, int *buttons, int a) {
-    if (a < 0 || a >= NACTIONS || !bind[a].bound) return;
-    if (bind[a].keyboard) keys[bind[a].code] = 1;
-    else *buttons |= 1 << (bind[a].code - 6);
+static void hold(int text) {
+    if (text <= 0 || text >= MAX_TEXT || !binds[text].set) return;
+    uint32_t code = binds[text].code;
+    if (binds[text].dev == 1) keys[code] = 1;
+    else if (code >= 6 && code <= 8) buttons |= 1 << (code - 6);
 }
-// makes the held keys and buttons those of `keys` / `buttons`, and adds mouse movement
-static void apply(const uint8_t *keys, int buttons, int dx, int dy) {
+// the wheel has single steps: only on the press
+static void press(int text) {
+    if (text > 0 && text < MAX_TEXT && binds[text].set && binds[text].dev == 0 && (binds[text].code == 2 || binds[text].code == 5))
+        rt_dinput_pad_wheel(binds[text].code == 5 ? 120 : -120);
+    else hold(text);
+}
+// makes the held keys and buttons those of keys and buttons, and adds mouse movement
+static void apply(int dx, int dy) {
     for (int k = 1; k < 256; k++)
         if (keys[k] != held[k]) { held[k] = keys[k]; rt_dinput_pad_key((uint8_t)k, keys[k]); }
     if (dx || dy || buttons != held_buttons) rt_dinput_pad_mouse(dx, dy, buttons);
     held_buttons = buttons;
 }
-static void release_all(void) {
-    static const uint8_t none[256];
-    apply(none, 0, 0, 0);
-    frac_x = frac_y = 0;
+static void rest(void) {
+    memset(keys, 0, sizeof keys);
+    buttons = 0;
+    move_x = move_y = 0;
+    lean_mode = 0;
+    coc_lean(0.0f);
+    coc_walk(0, 1.0f, 1.0f, 1.0);
+    apply(0, 0);
 }
-
 static void close_pad(void) {
-    if (pad) { SDL_CloseGamepad(pad); pad = NULL; }
-    release_all();
+    if (pad) { SDL_CloseGamepad(pad); pad = NULL; rest(); }
 }
 static void open_first_pad(void) {
     int n = 0;
@@ -144,83 +143,164 @@ static void open_first_pad(void) {
     for (int i = 0; i < n && !pad; i++) {
         pad = SDL_OpenGamepad(ids[i]);
         if (!pad) rt_log("[pad] SDL_OpenGamepad failed: %s", SDL_GetError());
-        else rt_log("[pad] gamepad connected: %s", SDL_GetGamepadName(pad) ? SDL_GetGamepadName(pad) : "(no name)");
+        else rt_log("[pad] controller connected: %s", SDL_GetGamepadName(pad) ? SDL_GetGamepadName(pad) : "(no name)");
     }
     SDL_free(ids);
+    prev_buttons = ~0u;                                     // a button that is already down doesn't count
+}
+static int start(void) {
+    if (sdl_state == 0) {
+        sdl_state = SDL_Init(SDL_INIT_GAMEPAD) ? 1 : -1;
+        if (sdl_state == 1) SDL_SetGamepadEventsEnabled(false);   // the state is read directly; no event queue
+        else rt_log("[pad] SDL_Init(SDL_INIT_GAMEPAD) failed: %s; controllers are not available", SDL_GetError());
+    }
+    return sdl_state == 1;
 }
 
-static float axis(SDL_GamepadAxis a) { return (float)SDL_GetGamepadAxis(pad, a) / (float)SDL_JOYSTICK_AXIS_MAX; }
+static int down(SDL_GamepadButton b) { return (now_buttons >> b) & 1; }
+static int pressed(SDL_GamepadButton b) { return (now_buttons & ~prev_buttons) >> b & 1; }
+static double axis(SDL_GamepadAxis a) { double v = SDL_GetGamepadAxis(pad, a); return v < 0 ? v / 32768.0 : v / 32767.0; }
+// the strength after the dead zone and the curve, 0 to 1, and the direction
+static double shape(double x, double y, double *nx, double *ny) {
+    double m = sqrt(x * x + y * y);
+    if (m < DEADZONE) { *nx = *ny = 0; return 0; }
+    *nx = x / m; *ny = y / m;
+    return pow(((m > 1 ? 1 : m) - DEADZONE) / (1 - DEADZONE), CURVE);
+}
 
-// enhance.c's input hook: once per keyboard read of the game
-void coc_pad_poll(void) {
-    if (!rt_enh || rt_enh->pad != 1) {
-        if (pad || held_buttons) close_pad();
-        else { for (int k = 1; k < 256; k++) if (held[k]) { release_all(); break; } }
-        return;
-    }
-    uint64_t t = now_ns();
-    if (t - last_ns < POLL_NS) return;
-    float dt = last_ns ? (float)(t - last_ns) * 1e-9f : 0.0f;
-    if (dt > 0.05f) dt = 0.05f;
-    last_ns = t;
-    if (sdl_state == 0) {
-        if (!SDL_Init(SDL_INIT_GAMEPAD)) {
-            rt_log("[pad] SDL_Init(SDL_INIT_GAMEPAD) failed: %s; the gamepad is not available", SDL_GetError());
-            sdl_state = -1;
-            return;
+static void walk_and_lean(double lx, double ly) {
+    float lean = 0.0f, dir_x = 1.0f, dir_y = 1.0f;
+    double speed = 1.0;
+    int dir_on = 0;
+    if (!coc_cfg.pad_lean) lean_mode = 0;
+    else if (pressed(SDL_GAMEPAD_BUTTON_LEFT_STICK)) lean_mode = !lean_mode;
+    if (lean_mode) {
+        double side = fabs(lx);
+        if (side > DEADZONE) {
+            double tilt = (side - DEADZONE) / (1.0 - DEADZONE);
+            lean = (float)(lx < 0 ? -tilt : tilt);
+            hold(lx < 0 ? T_LEANL : T_LEANR);
         }
-        SDL_SetGamepadEventsEnabled(false);   // the state is read directly (SDL_UpdateGamepads); no event queue
-        int v = SDL_GetVersion();
-        rt_log("[pad] SDL %d.%d.%d gamepad support started", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v));
-        sdl_state = 1;
+        lx = 0.0;
     }
-    if (sdl_state != 1) return;
+    double m = sqrt(lx * lx + ly * ly);
+    if (m >= DEADZONE) {
+        // The speed follows the tilt. The circle of the stick becomes a square, so a full diagonal is as fast as two keys.
+        double f = ((m > 1 ? 1 : m) - DEADZONE) / (1 - DEADZONE), nx = fabs(lx / m), ny = fabs(ly / m), big = nx > ny ? nx : ny;
+        double fx = nx / big * f, fy = ny / big * f;
+        if (fx < fy * SNAP) fx = 0;
+        else if (fy < fx * SNAP) fy = 0;
+        if (fy > 0.08) hold(ly > 0 ? T_FWD : T_BACK);
+        if (fx > 0.08) hold(lx > 0 ? T_RIGHT : T_LEFT);
+        if (fx > 0.08 || fy > 0.08) {
+            big = fx > fy ? fx : fy;
+            dir_x = (float)(fx / big);
+            dir_y = (float)(fy / big);
+            dir_on = 1;
+            speed = 0.2 + 0.8 * f;
+        }
+    }
+    coc_lean(lean);
+    coc_walk(dir_on, dir_x, dir_y, speed);
+}
+static void play(uint32_t now) {
+    for (size_t i = 0; i < sizeof pad_buttons / sizeof pad_buttons[0]; i++) {
+        if (pressed(pad_buttons[i].button)) press(pad_buttons[i].text);
+        else if (down(pad_buttons[i].button)) hold(pad_buttons[i].text);
+    }
+    if (pressed(SDL_GAMEPAD_BUTTON_BACK)) { view_inventory = 1; view_pressed = now; }
+    else if (now - view_pressed > 1000) view_inventory = 0;
+    if (axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0.35) hold(T_AIM);
+    if (axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.35) hold(T_FIRE);
+    if (pressed(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) {       // the key of the next slot; the game skips an empty slot
+        weapon_slot = (weapon_slot + 1) % 8;
+        pulse_text = weapon_texts[weapon_slot];
+        pulse_until = now + 120;
+    }
+    if (pulse_text && (int32_t)(pulse_until - now) > 0) hold(pulse_text);
+}
+static void menu(uint32_t now) {
+    static const struct { SDL_GamepadButton button; uint8_t dik; } arrows[4] = {
+        {SDL_GAMEPAD_BUTTON_DPAD_UP, DIK_UP}, {SDL_GAMEPAD_BUTTON_DPAD_DOWN, DIK_DOWN},
+        {SDL_GAMEPAD_BUTTON_DPAD_LEFT, DIK_LEFT}, {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, DIK_RIGHT}};
+    uint32_t dpad = 0;
+    for (int i = 0; i < 4; i++) if (down(arrows[i].button)) dpad |= 1u << i;
+    if (dpad) {                                             // one step for a press, then repeated while it is held
+        if (dpad != menu_dpad) { menu_pulse_end = now + 60; menu_next_pulse = now + 400; }
+        else if ((int32_t)(now - menu_next_pulse) >= 0) { menu_pulse_end = now + 60; menu_next_pulse = now + 120; }
+        for (int i = 0; i < 4; i++) if ((dpad >> i & 1) && (int32_t)(menu_pulse_end - now) > 0) keys[arrows[i].dik] = 1;
+        menu_keys = 1;
+    }
+    menu_dpad = dpad;
+    if (view_inventory && pressed(SDL_GAMEPAD_BUTTON_BACK)) press(T_INVENTORY);   // it opened the inventory, so it closes it
+    else if (view_inventory && down(SDL_GAMEPAD_BUTTON_BACK)) hold(T_INVENTORY);
+    if (down(SDL_GAMEPAD_BUTTON_SOUTH)) { if (menu_keys) keys[DIK_RETURN] = 1; else buttons |= 1; }
+}
+static void rumble(uint32_t now) {
+    uint16_t low = 0, high = 0;
+    if (coc_cfg.pad_rumble && coc_in_play()) coc_rumble(&low, &high);
+    if (low == rumble_low && high == rumble_high && (!(low | high) || now - rumble_ms < 100)) return;
+    rumble_low = low; rumble_high = high; rumble_ms = now;
+    SDL_RumbleGamepad(pad, low, high, low | high ? 250 : 0);
+}
+
+// enhance.c's input hook: once for each keyboard read of the game
+void coc_pad_poll(void) {
+    if (!coc_cfg.pad) { close_pad(); return; }
+    uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (t - last_ns < POLL_NS || !start()) return;
+    double dt = last_ns ? (double)(t - last_ns) * 1e-9 : 0.0;
+    if (dt > 0.1) dt = 0.1;
+    last_ns = t;
+    uint32_t now = (uint32_t)(t / 1000000u);
     SDL_UpdateGamepads();
-    if (pad && !SDL_GamepadConnected(pad)) { rt_log("[pad] gamepad disconnected"); close_pad(); }
+    if (pad && !SDL_GamepadConnected(pad)) { rt_log("[pad] controller disconnected"); close_pad(); }
     if (!pad && t - last_detect_ns >= 1000000000u) { last_detect_ns = t; open_first_pad(); }
     if (!pad) return;
-    if (t - last_binds_ns >= 2000000000u || !binds_loaded) { last_binds_ns = t; binds_load(); }
+    if (t - last_binds_ns >= 2000000000u || binds_from < 0) { last_binds_ns = t; binds_load(); }
 
-    uint8_t keys[256]; memset(keys, 0, sizeof keys);
-    int buttons = 0;
-    // movement
-    float lx = axis(SDL_GAMEPAD_AXIS_LEFTX), ly = axis(SDL_GAMEPAD_AXIS_LEFTY);
-    if (ly < -MOVE_ON) { want_action(keys, &buttons, A_FORWARD); keys[DIK_UP] = 1; }
-    if (ly > MOVE_ON) { want_action(keys, &buttons, A_BACK); keys[DIK_DOWN] = 1; }
-    if (lx < -MOVE_ON) { want_action(keys, &buttons, A_LEFT); keys[DIK_LEFT] = 1; }
-    if (lx > MOVE_ON) { want_action(keys, &buttons, A_RIGHT); keys[DIK_RIGHT] = 1; }
-    // buttons
-    static const struct { SDL_GamepadButton b; int a; uint8_t extra; } map[] = {
-        {SDL_GAMEPAD_BUTTON_SOUTH, A_JUMP, DIK_RETURN}, {SDL_GAMEPAD_BUTTON_EAST, A_CROUCH, 0},
-        {SDL_GAMEPAD_BUTTON_WEST, A_ACTION, 0}, {SDL_GAMEPAD_BUTTON_NORTH, A_RELOAD, 0},
-        {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, A_LEANLEFT, 0}, {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, A_LEANRIGHT, 0},
-        {SDL_GAMEPAD_BUTTON_LEFT_STICK, A_SNEAK, 0}, {SDL_GAMEPAD_BUTTON_RIGHT_STICK, A_LOOKSTRAFE, 0},
-        {SDL_GAMEPAD_BUTTON_DPAD_UP, A_HEAL, DIK_UP}, {SDL_GAMEPAD_BUTTON_DPAD_DOWN, A_HIDEWEAPON, DIK_DOWN},
-        {SDL_GAMEPAD_BUTTON_BACK, A_INVENTORY, 0}, {SDL_GAMEPAD_BUTTON_START, -1, DIK_ESCAPE},
-        {SDL_GAMEPAD_BUTTON_MISC1, A_SKIP, 0},
-    };
-    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
-        if (SDL_GetGamepadButton(pad, map[i].b)) { want_action(keys, &buttons, map[i].a); if (map[i].extra) keys[map[i].extra] = 1; }
-    if (axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > TRIGGER_ON) want_action(keys, &buttons, A_AIM);
-    if (axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > TRIGGER_ON) want_action(keys, &buttons, A_FIRE);
-    // weapon slots: a D-pad press selects the previous or next slot and holds that slot's key while it is held
-    int dl = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT), dr = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
-    if (dl && !dpad_prev[0]) slot = (slot + NSLOTS - 1) % NSLOTS;
-    if (dr && !dpad_prev[1]) slot = (slot + 1) % NSLOTS;
-    dpad_prev[0] = dl; dpad_prev[1] = dr;
-    if (dl) keys[DIK_LEFT] = 1;
-    if (dr) keys[DIK_RIGHT] = 1;
-    if (dl || dr) want_action(keys, &buttons, A_SLOT1 + slot);
-    // looking: the right stick moves the mouse
-    float rx = axis(SDL_GAMEPAD_AXIS_RIGHTX), ry = axis(SDL_GAMEPAD_AXIS_RIGHTY);
-    float m = sqrtf(rx * rx + ry * ry);
-    int dx = 0, dy = 0;
-    if (m > STICK_DEAD) {
-        float s = ((m > 1.0f ? 1.0f : m) - STICK_DEAD) / (1.0f - STICK_DEAD);
-        float k = LOOK_SPEED * s * s * dt / m;
-        frac_x += rx * k; frac_y += ry * k;
-        dx = (int)frac_x; dy = (int)frac_y;
-        frac_x -= (float)dx; frac_y -= (float)dy;
-    } else frac_x = frac_y = 0;
-    apply(keys, buttons, dx, dy);
+    now_buttons = 0;
+    for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT && b < 32; b++) if (SDL_GetGamepadButton(pad, (SDL_GamepadButton)b)) now_buttons |= 1u << b;
+    memset(keys, 0, sizeof keys);
+    buttons = 0;
+    if (down(SDL_GAMEPAD_BUTTON_START)) keys[DIK_ESCAPE] = 1;
+    double lx = axis(SDL_GAMEPAD_AXIS_LEFTX), ly = -axis(SDL_GAMEPAD_AXIS_LEFTY), nx, ny;   // up is positive
+    double rx = axis(SDL_GAMEPAD_AXIS_RIGHTX), ry = -axis(SDL_GAMEPAD_AXIS_RIGHTY);
+    if (coc_in_play()) {
+        walk_and_lean(lx, ly);
+        play(now);
+        double turn = coc_cfg.pad_look * M_PI / 180.0 * shape(rx, ry, &nx, &ny) * dt;
+        double per_count = (double)coc_look_mul() * coc_look_base();
+        if (turn > 0 && per_count > 0) {
+            move_x += turn * nx / per_count;
+            move_y += turn * (coc_cfg.pad_invert != coc_inverts_mouse() ? ny : -ny) / per_count;
+        }
+        menu_dpad = 0;
+    } else {
+        lean_mode = 0;
+        coc_lean(0.0f);
+        coc_walk(0, 1.0f, 1.0f, 1.0);
+        if (coc_menu_open()) {
+            uint32_t w = 0, h = 0;
+            d3d9_enh_back_buffer(&w, &h);
+            double f = shape(fabs(lx) > fabs(rx) ? lx : rx, fabs(ly) > fabs(ry) ? ly : ry, &nx, &ny), speed = (h ? h : 1080) * 0.9 * dt;
+            move_x += speed * f * nx;                       // a full tilt crosses the height of the screen in about a second
+            move_y -= speed * f * ny;
+            if (f > 0) menu_keys = 0;
+            menu(now);
+        } else menu_dpad = 0;
+    }
+    prev_buttons = now_buttons;
+    int dx = (int)move_x, dy = (int)move_y;
+    move_x -= dx; move_y -= dy;
+    apply(dx, dy);
+    rumble(now);
+}
+
+// a loading screen that waits (fixes.c): bit 0 A or Start, bit 1 the D-pad to the right
+int coc_pad_loading_keys(void) {
+    if (!coc_cfg.pad || !pad || sdl_state != 1) return 0;
+    SDL_UpdateGamepads();
+    return (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_SOUTH) || SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START) ? 1 : 0) |
+           (SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT) ? 2 : 0);
 }
