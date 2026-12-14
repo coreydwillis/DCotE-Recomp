@@ -1,0 +1,50 @@
+# Builds the runtime on Linux, and translates and runs a small Windows program. It needs no game files.
+name: Linux
+
+on:
+  push:
+    branches: [main, linux]
+    paths-ignore: ["**.md"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CAPSTONE_SHA256: 6427a724726d161d1e05fb49fff8cd0064f67836c04ffca3c11d6d859e719caa
+  DXVK_VERSION: 3.1.1
+  DXVK_SHA256: 506fa1ea5bb6ce9a89e11436f7ab5191bc0196e8a577e0cf0b16a45bbc9991b7
+
+jobs:
+  linux:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tools
+        timeout-minutes: 12
+        run: |
+          printf 'Acquire::Retries "3";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\n' | sudo tee /etc/apt/apt.conf.d/99timeout
+          timeout 120 sudo apt-get update -q || sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends clang lld make pkg-config xvfb gcc-mingw-w64-i686 libsdl3-dev \
+            libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libvulkan1 mesa-vulkan-drivers
+          curl -fsSL -o capstone.tar.gz https://github.com/capstone-engine/capstone/archive/refs/tags/5.0.7.tar.gz
+          echo "$CAPSTONE_SHA256  capstone.tar.gz" | sha256sum -c
+          tar -xf capstone.tar.gz -C Recomp-Framework/third_party
+      # DXVK's own build for Linux, with its headers
+      - name: DXVK
+        run: |
+          curl -fsSL -o dxvk.tar.gz "https://github.com/doitsujin/dxvk/releases/download/v$DXVK_VERSION/dxvk-native-$DXVK_VERSION-steamrt-sniper.tar.gz"
+          echo "$DXVK_SHA256  dxvk.tar.gz" | sha256sum -c
+          mkdir dxvk && tar -xf dxvk.tar.gz -C dxvk
+      - name: Build the runtime
+        working-directory: Recomp-Framework/win32
+        run: make -k -j"$(nproc)" -f linux/linux.mk all
+      - name: Translate and run a Windows program
+        working-directory: Recomp-Framework/win32
+        run: xvfb-run -a make -f linux/linux.mk test

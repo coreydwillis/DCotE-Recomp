@@ -24,9 +24,15 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#ifndef __linux__
 #include "native/wsi/native_host.h"
+#endif
 extern "C" {
 #include "com32.h"
+#include "rt_enh.h"
+void *rt_window_layer(uint32_t hwnd);
+void rt_window_size(uint32_t hwnd, int *w, int *h);
+void rt_cocoa_screen_size(int *w, int *h);
 }
 
 // ---------------- wrappers ----------------
@@ -137,7 +143,11 @@ uint32_t forward(CPU *c, ComObj *self, const ComMethod *m) {
         case 'i': a[ai++] = (U)(intptr_t)(int32_t)v; break;
         case 'p': a[ai++] = (U)gp(v); break;
         case 'I': a[ai++] = (U)unwrap(v); break;
+#ifdef __linux__
+        case 'W': a[ai++] = (U)(v ? rt_window_layer(v) : nullptr); break;
+#else
         case 'W': a[ai++] = (U)v; break;
+#endif
         case 'n': a[ai++] = 0; break;
         case 'P':
             if (v) { pp_in(v, &pps[npp]); pp_guest[npp] = v; a[ai++] = (U)&pps[npp]; npp++; } else a[ai++] = 0;
@@ -157,6 +167,15 @@ uint32_t forward(CPU *c, ComObj *self, const ComMethod *m) {
     if (g_trace) rt_log("[d3d9] %s(%s) -> 0x%x", m->name, m->sig, r);
     return r;
 }
+
+#ifdef __linux__
+}
+#include "../linux/d3d9_linux.h"
+namespace {
+#define LINUX_OWN(own, forwarded) own
+#else
+#define LINUX_OWN(own, forwarded) forwarded
+#endif
 
 // ---- IUnknown ----
 uint32_t m_AddRef(CPU *c, ComObj *self, const ComMethod *m) { return reinterpret_cast<Wrap *>(self)->host->AddRef(); }
@@ -208,14 +227,27 @@ uint32_t m_GetCreationParameters(CPU *c, ComObj *self, const ComMethod *m) {
     auto *d = reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host);
     D3DDEVICE_CREATION_PARAMETERS p = {};
     HRESULT hr = d->GetCreationParameters(&p);
-    if (SUCCEEDED(hr) && M(1)) { wr32(M(1), p.AdapterOrdinal); wr32(M(1) + 4, (uint32_t)p.DeviceType); wr32(M(1) + 8, (uint32_t)(uintptr_t)p.hFocusWindow); wr32(M(1) + 12, p.BehaviorFlags); }
+    if (SUCCEEDED(hr) && M(1)) { wr32(M(1), p.AdapterOrdinal); wr32(M(1) + 4, (uint32_t)p.DeviceType); 
+#ifdef __linux__
+        wr32(M(1) + 8, guest_window(screen.pp[7], p.hFocusWindow));
+#else
+        wr32(M(1) + 8, (uint32_t)(uintptr_t)p.hFocusWindow);
+#endif
+        wr32(M(1) + 12, p.BehaviorFlags); }
     return (uint32_t)hr;
 }
 uint32_t m_GetPresentParameters(CPU *c, ComObj *self, const ComMethod *m) {
     auto *s = reinterpret_cast<IDirect3DSwapChain9 *>(reinterpret_cast<Wrap *>(self)->host);
     D3DPRESENT_PARAMETERS p = {};
     HRESULT hr = s->GetPresentParameters(&p);
+#ifdef __linux__
+    if (SUCCEEDED(hr) && M(1)) {
+        pp_out(&p, M(1));
+        for (uint32_t i : {7u, 8u, 12u, 13u}) wr32(M(1) + 4 * i, screen.pp[i]);   // what the game asked for
+    }
+#else
     if (SUCCEEDED(hr) && M(1)) pp_out(&p, M(1));
+#endif
     return (uint32_t)hr;
 }
 uint32_t m_Clear(CPU *c, ComObj *self, const ComMethod *m) {
@@ -344,7 +376,7 @@ const ComMethod d3d9_m[] = {
     FWD("GetAdapterModeCount", "uu", 6), FWD("EnumAdapterModes", "uuup", 7), FWD("GetAdapterDisplayMode", "up", 8),
     FWD("CheckDeviceType", "uuuuu", 9), FWD("CheckDeviceFormat", "uuuuuu", 10), FWD("CheckDeviceMultiSampleType", "uuuuup", 11),
     FWD("CheckDepthStencilMatch", "uuuuu", 12), FWD("CheckDeviceFormatConversion", "uuuu", 13), FWD("GetDeviceCaps", "uup", 14),
-    SPC("GetAdapterMonitor", 2, m_GetAdapterMonitor), FWD("CreateDevice", "uuWuPOd", 16),
+    SPC("GetAdapterMonitor", 2, m_GetAdapterMonitor), LINUX_OWN(SPC("CreateDevice", 7, m_CreateDevice), FWD("CreateDevice", "uuWuPOd", 16)),
 };
 const ComMethod device_m[] = {
     UNK,
@@ -352,8 +384,8 @@ const ComMethod device_m[] = {
     FWD("GetDirect3D", "O3", 6), FWD("GetDeviceCaps", "p", 7), FWD("GetDisplayMode", "up", 8),
     SPC("GetCreationParameters", 2, m_GetCreationParameters), FWD("SetCursorProperties", "uuI", 10),
     FWD("SetCursorPosition", "iiu", 11), FWD("ShowCursor", "u", 12), FWD("CreateAdditionalSwapChain", "POW", 13),
-    FWD("GetSwapChain", "uOW", 14), FWD("GetNumberOfSwapChains", "", 15), FWD("Reset", "P", 16),
-    FWD("Present", "ppWn", 17), FWD("GetBackBuffer", "uuuOS", 18), FWD("GetRasterStatus", "up", 19),
+    FWD("GetSwapChain", "uOW", 14), FWD("GetNumberOfSwapChains", "", 15), LINUX_OWN(SPC("Reset", 2, m_Reset), FWD("Reset", "P", 16)),
+    LINUX_OWN(SPC("Present", 5, m_Present), FWD("Present", "ppWn", 17)), FWD("GetBackBuffer", "uuuOS", 18), FWD("GetRasterStatus", "up", 19),
     FWD("SetDialogBoxMode", "u", 20), FWD("SetGammaRamp", "uup", 21), FWD("GetGammaRamp", "up", 22),
     FWD("CreateTexture", "uuuuuuOTn", 23), FWD("CreateVolumeTexture", "uuuuuuuOVn", 24), FWD("CreateCubeTexture", "uuuuuOCn", 25),
     FWD("CreateVertexBuffer", "uuuuOBn", 26), FWD("CreateIndexBuffer", "uuuuOXn", 27), FWD("CreateRenderTarget", "uuuuuuOSn", 28),
@@ -368,7 +400,7 @@ const ComMethod device_m[] = {
     FWD("SetRenderState", "uu", 57), FWD("GetRenderState", "up", 58), FWD("CreateStateBlock", "uOL", 59),
     FWD("BeginStateBlock", "", 60), FWD("EndStateBlock", "OL", 61), FWD("SetClipStatus", "p", 62), FWD("GetClipStatus", "p", 63),
     FWD("GetTexture", "uOb", 64), FWD("SetTexture", "uI", 65), FWD("GetTextureStageState", "uup", 66),
-    FWD("SetTextureStageState", "uuu", 67), FWD("GetSamplerState", "uup", 68), FWD("SetSamplerState", "uuu", 69),
+    FWD("SetTextureStageState", "uuu", 67), FWD("GetSamplerState", "uup", 68), LINUX_OWN(SPC("SetSamplerState", 4, m_SetSamplerState), FWD("SetSamplerState", "uuu", 69)),
     FWD("ValidateDevice", "p", 70), FWD("SetPaletteEntries", "up", 71), FWD("GetPaletteEntries", "up", 72),
     FWD("SetCurrentTexturePalette", "u", 73), FWD("GetCurrentTexturePalette", "p", 74), FWD("SetScissorRect", "p", 75),
     FWD("GetScissorRect", "p", 76), FWD("SetSoftwareVertexProcessing", "u", 77), FWD("GetSoftwareVertexProcessing", "", 78),
@@ -376,13 +408,13 @@ const ComMethod device_m[] = {
     FWD("DrawPrimitive", "uuu", 81), FWD("DrawIndexedPrimitive", "uiuuuu", 82), FWD("DrawPrimitiveUP", "uupu", 83),
     FWD("DrawIndexedPrimitiveUP", "uuuupupu", 84), FWD("ProcessVertices", "uuuIIu", 85), FWD("CreateVertexDeclaration", "pOD", 86),
     FWD("SetVertexDeclaration", "I", 87), FWD("GetVertexDeclaration", "OD", 88), FWD("SetFVF", "u", 89), FWD("GetFVF", "p", 90),
-    FWD("CreateVertexShader", "pOK", 91), FWD("SetVertexShader", "I", 92), FWD("GetVertexShader", "OK", 93),
+    LINUX_OWN(SPC("CreateVertexShader", 3, m_CreateVertexShader), FWD("CreateVertexShader", "pOK", 91)), FWD("SetVertexShader", "I", 92), FWD("GetVertexShader", "OK", 93),
     FWD("SetVertexShaderConstantF", "upu", 94), FWD("GetVertexShaderConstantF", "upu", 95),
     FWD("SetVertexShaderConstantI", "upu", 96), FWD("GetVertexShaderConstantI", "upu", 97),
     FWD("SetVertexShaderConstantB", "upu", 98), FWD("GetVertexShaderConstantB", "upu", 99),
     FWD("SetStreamSource", "uIuu", 100), FWD("GetStreamSource", "uOBpp", 101), FWD("SetStreamSourceFreq", "uu", 102),
     FWD("GetStreamSourceFreq", "up", 103), FWD("SetIndices", "I", 104), FWD("GetIndices", "OX", 105),
-    FWD("CreatePixelShader", "pOP", 106), FWD("SetPixelShader", "I", 107), FWD("GetPixelShader", "OP", 108),
+    LINUX_OWN(SPC("CreatePixelShader", 3, m_CreatePixelShader), FWD("CreatePixelShader", "pOP", 106)), FWD("SetPixelShader", "I", 107), FWD("GetPixelShader", "OP", 108),
     FWD("SetPixelShaderConstantF", "upu", 109), FWD("GetPixelShaderConstantF", "upu", 110),
     FWD("SetPixelShaderConstantI", "upu", 111), FWD("GetPixelShaderConstantI", "upu", 112),
     FWD("SetPixelShaderConstantB", "upu", 113), FWD("GetPixelShaderConstantB", "upu", 114),
@@ -446,23 +478,20 @@ const ComClass *class_for(char k) {
 }
 
 // ---------------- backend loading and the host WSI ----------------
-extern "C" {
-void *rt_window_layer(uint32_t hwnd);
-void rt_window_size(uint32_t hwnd, int *w, int *h);
-void rt_cocoa_screen_size(int *w, int *h);
-}
+#ifndef __linux__
 void wsi_size(void *hwnd, uint32_t *w, uint32_t *h) { int a = 0, b = 0; rt_window_size((uint32_t)(uintptr_t)hwnd, &a, &b); *w = (uint32_t)a; *h = (uint32_t)b; }
 void *wsi_layer(void *hwnd) { return rt_window_layer((uint32_t)(uintptr_t)hwnd); }
 int wsi_is_window(void *hwnd) { return rt_window_layer((uint32_t)(uintptr_t)hwnd) != nullptr; }
 void wsi_display(uint32_t *w, uint32_t *h, uint32_t *mhz) { int a, b; rt_cocoa_screen_size(&a, &b); *w = (uint32_t)a; *h = (uint32_t)b; *mhz = 60000; }
+#endif
 
 typedef IDirect3D9 *(WINAPI *PFN_Create9)(UINT);
-
-bool readable(const std::string &p) { return access(p.c_str(), R_OK) == 0; }
 
 // The Vulkan driver: KosmicKrisp built by `make kosmickrisp` (<exe dir>/kosmickrisp in a dev build; in an app
 // bundle the ICD json is in Contents/Resources/kosmickrisp and the driver + loader in Contents/Frameworks/kosmickrisp).
 // VK_DRIVER_FILES / VK_ICD_FILENAMES set by the user win.
+#ifndef __linux__
+bool readable(const std::string &p) { return access(p.c_str(), R_OK) == 0; }
 void setup_vulkan() {
     std::string exe = rt_exe_dir;
     const char *vars[] = {"VK_DRIVER_FILES", "VK_ICD_FILENAMES"};
@@ -480,11 +509,14 @@ void setup_vulkan() {
     }
     if (!user_icd) rt_log("[d3d9] no bundled KosmicKrisp (make kosmickrisp); using the system's Vulkan drivers");
 }
+#endif
 
 PFN_Create9 load_backend() {
     static PFN_Create9 create;
     if (create) return create;
+#ifndef __linux__
     setup_vulkan();
+#endif
     // DXVK's logs and caches go to the app's data folder, never the game's (the working directory)
     std::string logs = std::string(rt_data_dir) + "/dxvk";
     mkdir(logs.c_str(), 0755);
@@ -494,12 +526,19 @@ PFN_Create9 load_backend() {
     const char *path = getenv("RT_D3D9_LIBRARY");
     std::vector<std::string> tries;
     if (path) tries.push_back(path);
+#ifdef __linux__
+    tries.push_back(std::string(rt_exe_dir) + "/libdxvk_d3d9.so.0");
+    tries.push_back("libdxvk_d3d9.so.0");
+    setenv("DXVK_WSI_DRIVER", "SDL3", 1);   // host_sdl.c
+#else
     tries.push_back(std::string(rt_exe_dir) + "/../Frameworks/libdxvk_d3d9.dylib");
     tries.push_back(std::string(rt_exe_dir) + "/dxvk/libdxvk_d3d9.dylib");
     tries.push_back("libdxvk_d3d9.dylib");
+#endif
     void *lib = nullptr;
     for (auto &t : tries) if ((lib = dlopen(t.c_str(), RTLD_NOW | RTLD_LOCAL))) { rt_log("[d3d9] backend: %s", t.c_str()); break; }
     if (!lib) { rt_log("[d3d9] no d3d9 backend found (set RT_D3D9_LIBRARY): %s", dlerror()); return nullptr; }
+#ifndef __linux__
     auto setcb = reinterpret_cast<void (*)(const DxvkHostWsiCallbacks *)>(dlsym(lib, "dxvk_host_wsi_set_callbacks"));
     if (setcb) {
         static DxvkHostWsiCallbacks cb = {};
@@ -507,6 +546,7 @@ PFN_Create9 load_backend() {
         setcb(&cb);
         setenv("DXVK_WSI_DRIVER", "Host", 0);
     }
+#endif
     create = reinterpret_cast<PFN_Create9>(dlsym(lib, "Direct3DCreate9"));
     return create;
 }
