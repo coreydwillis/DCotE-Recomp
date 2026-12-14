@@ -65,4 +65,22 @@ jobs:
           out=$(DCoTE_Recomp/bin/DCoTERecomp --prepare empty || true)
           echo "$out"
           case "$out" in "error This folder has no Engine/CoCMainWin32.exe."*) ;; *) exit 1 ;; esac
-          du -sh DCoTE_Recomp DCoTE_Recomp/*
+      - name: Check the patches
+        run: |
+          app=build/linux/DCoTE_Recomp
+          python3 ../../.github/scripts/check_patches.py ../.. $app/Helpers/clang $app/bin/DCoTERecomp
+      - name: Compress
+        working-directory: Recomp-Framework/win32/build/linux
+        run: |
+          version=$(cat "$GITHUB_WORKSPACE/VERSION")
+          file="DCoTE_Recomp_${version}_Linux_x86_64.tar.zst"
+          echo "$version" > DCoTE_Recomp/Resources/version
+          mkdir dist
+          tar -I 'zstd -19 -T0' -cf "dist/$file" DCoTE_Recomp
+          printf '{\n  "version": "%s",\n  "commit": "%s",\n  "file": "%s",\n  "sha256": "%s"\n}\n' \
+              "$version" "$GITHUB_SHA" "$file" "$(sha256sum "dist/$file" | cut -d' ' -f1)" | tee dist/recomp-linux.json
+          ls -lh dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: recomp-linux
+          path: Recomp-Framework/win32/build/linux/dist
