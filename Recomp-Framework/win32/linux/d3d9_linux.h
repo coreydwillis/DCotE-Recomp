@@ -2,6 +2,7 @@
 extern "C" {
 void rt_cocoa_set_size(uint32_t hwnd, int w, int h);
 void rt_cocoa_full_screen(uint32_t hwnd, int on);
+bool SDL_GetWindowSizeInPixels(struct SDL_Window *window, int *w, int *h);
 }
 static uint32_t frame_no, bb_w, bb_h;
 extern "C" uint32_t d3d9_frame(void) { return frame_no; }
@@ -54,6 +55,50 @@ IDirect3DDevice9 *device_of(ComObj *self) { return reinterpret_cast<IDirect3DDev
 }   // namespace
 #include "d3d9_draw.h"
 namespace {
+// The display modes, as in d3d9_metal.m: common sizes that fit the screen, the screen itself and the player's resolution,
+// at the 60 Hz that the game asks for. The real modes don't matter, because the game always draws in a window.
+std::vector<std::pair<uint32_t, uint32_t>> mode_list() {
+    static const uint16_t common[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1152, 864}, {1280, 720}, {1280, 768}, {1280, 800},
+                                         {1280, 960}, {1280, 1024}, {1360, 768}, {1366, 768}, {1440, 900}, {1600, 900}, {1600, 1200},
+                                         {1680, 1050}, {1920, 1080}, {1920, 1200}, {2560, 1440}, {2560, 1600}};
+    int sw = 0, sh = 0;
+    rt_cocoa_screen_size(&sw, &sh);
+    std::vector<std::pair<uint32_t, uint32_t>> v;
+    auto add = [&v](int w, int h) {
+        std::pair<uint32_t, uint32_t> m(w, h);
+        if (w > 0 && h > 0 && std::find(v.begin(), v.end(), m) == v.end()) v.push_back(m);
+    };
+    for (auto &s : common) if (s[0] <= sw && s[1] <= sh) add(s[0], s[1]);
+    add(sw, sh);
+    add(rt_options.width, rt_options.height);
+    return v;
+}
+void write_mode(uint32_t p, uint32_t w, uint32_t h) { wr32(p, w); wr32(p + 4, h); wr32(p + 8, 60); wr32(p + 12, D3DFMT_X8R8G8B8); }
+uint32_t m_GetAdapterModeCount(CPU *c, ComObj *self, const ComMethod *m) {
+    return M(1) || M(2) != D3DFMT_X8R8G8B8 ? 0 : (uint32_t)mode_list().size();
+}
+uint32_t m_EnumAdapterModes(CPU *c, ComObj *self, const ComMethod *m) {
+    if (M(1) || !M(4)) return (uint32_t)D3DERR_INVALIDCALL;
+    if (M(2) != D3DFMT_X8R8G8B8) return (uint32_t)D3DERR_NOTAVAILABLE;
+    auto modes = mode_list();
+    if (M(3) >= modes.size()) return (uint32_t)D3DERR_INVALIDCALL;
+    write_mode(M(4), modes[M(3)].first, modes[M(3)].second);
+    return 0;
+}
+uint32_t m_GetAdapterDisplayMode(CPU *c, ComObj *self, const ComMethod *m) {
+    if (M(1) || !M(2)) return (uint32_t)D3DERR_INVALIDCALL;
+    int w = 0, h = 0;
+    rt_cocoa_screen_size(&w, &h);
+    write_mode(M(2), (uint32_t)w, (uint32_t)h);
+    return 0;
+}
+uint32_t m_GetDisplayMode(CPU *c, ComObj *self, const ComMethod *m) {
+    if (M(1) || !M(2)) return (uint32_t)D3DERR_INVALIDCALL;
+    int w = (int)bb_w, h = (int)bb_h;
+    if (screen.pp[8]) rt_cocoa_screen_size(&w, &h);
+    write_mode(M(2), (uint32_t)w, (uint32_t)h);
+    return 0;
+}
 uint32_t m_CreateDevice(CPU *c, ComObj *self, const ComMethod *m) {
     auto *d = reinterpret_cast<IDirect3D9 *>(reinterpret_cast<Wrap *>(self)->host);
     if (!M(5) || !M(6)) return (uint32_t)D3DERR_INVALIDCALL;
@@ -77,9 +122,25 @@ uint32_t m_Reset(CPU *c, ComObj *self, const ComMethod *m) {
     else rt_log("[d3d9] Reset failed (0x%x)", (unsigned)hr);
     return (uint32_t)hr;
 }
+// The picture keeps its shape in a window of another shape, between black bars (host_sdl.c puts the pointer there too).
+// False: it fills the window.
+bool picture_place(uint32_t hwnd, RECT *r) {
+    int w = 0, h = 0;
+    auto *win = (struct SDL_Window *)host_window(hwnd ? hwnd : screen.pp[7]);
+    if (!win || !bb_w || !bb_h || !SDL_GetWindowSizeInPixels(win, &w, &h) || w <= 0 || h <= 0) return false;
+    double k = fmin((double)w / bb_w, (double)h / bb_h);
+    int pw = (int)lround(bb_w * k), ph = (int)lround(bb_h * k);
+    if (pw < 1 || ph < 1 || (w - pw < 2 && h - ph < 2)) return false;
+    r->left = (w - pw) / 2; r->top = (h - ph) / 2;
+    r->right = r->left + pw; r->bottom = r->top + ph;
+    return true;
+}
 uint32_t m_Present(CPU *c, ComObj *self, const ComMethod *m) {
     ramp_apply(device_of(self));
-    HRESULT hr = device_of(self)->Present((const RECT *)gp(M(1)), (const RECT *)gp(M(2)), host_window(M(3)), nullptr);
+    RECT place;
+    const RECT *to = (const RECT *)gp(M(2));
+    if (!to && picture_place(M(3), &place)) to = &place;
+    HRESULT hr = device_of(self)->Present((const RECT *)gp(M(1)), to, host_window(M(3)), nullptr);
     frame_no++;
     pace();
     rt_pause_point();

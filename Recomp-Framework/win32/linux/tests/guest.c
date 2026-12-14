@@ -117,8 +117,21 @@ static DWORD pixel(int px, int py) {
     if (back) IDirect3DSurface9_Release(back);
     return v;
 }
+static IDirect3D9 *d3d;
+// the list has the screen itself, and every mode has the 60 Hz that a game asks for, whatever the screen has
+static int display_modes(void) {
+    D3DDISPLAYMODE now, m;
+    d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    if (!d3d || FAILED(IDirect3D9_GetAdapterDisplayMode(d3d, 0, &now))) return 0;
+    UINT n = IDirect3D9_GetAdapterModeCount(d3d, 0, D3DFMT_X8R8G8B8);
+    int found = 0;
+    for (UINT i = 0; i < n; i++) {
+        if (FAILED(IDirect3D9_EnumAdapterModes(d3d, 0, D3DFMT_X8R8G8B8, i, &m)) || m.RefreshRate != 60) return 0;
+        found += m.Width == now.Width && m.Height == now.Height;
+    }
+    return found == 1 && (int)now.Width == GetSystemMetrics(SM_CXSCREEN) && FAILED(IDirect3D9_EnumAdapterModes(d3d, 0, D3DFMT_X8R8G8B8, n, &m));
+}
 static int graphics_start(void) {
-    IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
     if (!d3d) return 0;
     pp.BackBufferWidth = 640; pp.BackBufferHeight = 480; pp.BackBufferFormat = D3DFMT_X8R8G8B8; pp.BackBufferCount = 1;
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD; pp.hDeviceWindow = main_window; pp.FullScreen_RefreshRateInHz = 60;
@@ -218,6 +231,7 @@ void start(void) {
     check("threads", threads());
     check("files", files());
     check("a window and a key", window());
+    check("display modes", display_modes());
     check("a Direct3D device", graphics_start());
     check("a triangle", graphics_draw());
     check("60 pictures a second", graphics_pace());
