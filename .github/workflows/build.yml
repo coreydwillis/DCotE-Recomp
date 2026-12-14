@@ -55,7 +55,7 @@ jobs:
           echo "$LLVM_SHA256  $RUNNER_TEMP/$file" | shasum -a 256 -c
           d="llvm-project-$LLVM_VERSION.src"
           tar -xf "$RUNNER_TEMP/$file" -C Recomp-Framework/third_party \
-              "$d/llvm" "$d/clang" "$d/lld" "$d/cmake" "$d/third-party" "$d/libunwind/include"
+              "$d/llvm" "$d/clang" "$d/lld" "$d/cmake" "$d/third-party" "$d/libc" "$d/libunwind/include"
           rm "$RUNNER_TEMP/$file"
           make -C CoC-Recomp llvm
 
