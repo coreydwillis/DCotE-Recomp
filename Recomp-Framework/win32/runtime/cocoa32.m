@@ -143,8 +143,13 @@ static void input_schedule(uint32_t hwnd) {
 - (void)keyUp:(NSEvent *)e { [self key:e down:0]; }
 - (void)flagsChanged:(NSEvent *)e {
     uint8_t vk = vk_of(e.keyCode); if (!vk) return;
-    NSEventModifierFlags f = e.modifierFlags;
+    NSUInteger f = e.modifierFlags;
+    // the flags have a bit for each side: with both Shift keys held, releasing one must not look like a press
+    static const struct { uint16_t key; uint32_t bit, sides; } side[] = {
+        {0x38, 0x2, 0x6}, {0x3C, 0x4, 0x6}, {0x3B, 0x1, 0x2001}, {0x3E, 0x2000, 0x2001}, {0x3A, 0x20, 0x60}, {0x3D, 0x40, 0x60}};
     int down = vk == 0x10 ? !!(f & NSEventModifierFlagShift) : vk == 0x11 ? !!(f & NSEventModifierFlagControl) : !!(f & NSEventModifierFlagOption);
+    for (size_t i = 0; i < sizeof side / sizeof side[0]; i++)
+        if (side[i].key == e.keyCode && (f & side[i].sides)) down = !!(f & side[i].bit);
     [self key:e down:down];
 }
 - (void)mouse:(NSEvent *)e msg:(uint32_t)msg {
@@ -189,6 +194,15 @@ static void input_schedule(uint32_t hwnd) {
     [self mouse:e msg:0x0200];
 }
 - (void)mouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
+- (void)rightMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }   // the game aims while the right button is held
+- (void)otherMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
+// the middle button (VK_MBUTTON) and the first side button (VK_XBUTTON1)
+- (void)other:(NSEvent *)e down:(int)down {
+    if (e.buttonNumber == 2) { rt_keys[4] = (uint8_t)down; [self mouse:e msg:down ? 0x0207 : 0x0208]; }
+    else if (e.buttonNumber == 3) rt_keys[5] = (uint8_t)down;
+}
+- (void)otherMouseDown:(NSEvent *)e { [self other:e down:1]; }
+- (void)otherMouseUp:(NSEvent *)e { [self other:e down:0]; }
 - (void)scrollWheel:(NSEvent *)e { __atomic_add_fetch(&rt_mouse_dz, (int)(e.scrollingDeltaY * 40), __ATOMIC_RELAXED); }
 - (void)mouseDown:(NSEvent *)e { rt_keys[1] = 1; [self mouse:e msg:0x0201]; }
 - (void)mouseUp:(NSEvent *)e { rt_keys[1] = 0; [self mouse:e msg:0x0202]; }
