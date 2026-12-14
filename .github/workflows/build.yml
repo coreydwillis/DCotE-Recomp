@@ -3,7 +3,7 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, quick-compiler]
     paths-ignore: ["**.md", ".github/workflows/upstream-watch.yml"]
   pull_request:
   workflow_dispatch:
@@ -13,7 +13,6 @@ permissions:
 
 env:
   LLVM_VERSION: 23.1.6
-  LLVM_SHA256: d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da
   CAPSTONE_SHA256: 6427a724726d161d1e05fb49fff8cd0064f67836c04ffca3c11d6d859e719caa
   FFMPEG_COMMIT: 3a0867c2bfda4a4d4309ca1a8cbdc6175e67f587
   NRD_COMMIT: fca9486957dececb7a7d5b5646d0829c667a01cf
@@ -37,36 +36,20 @@ jobs:
           dirname "$(find "$RUNNER_TEMP/slang" -name slangc -type f | head -1)" >> "$GITHUB_PATH"
           xcrun metal-nm --version || xcodebuild -downloadComponent MetalToolchain
 
-      # clang and lld take most of the build time and change only with this file or llvm.mk
-      - name: Restore the compiler
-        id: llvm
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            CoC-Recomp/build/llvm
-            Recomp-Framework/third_party/llvm-project-${{ env.LLVM_VERSION }}.src/llvm/LICENSE.TXT
-          key: llvm-${{ env.LLVM_VERSION }}-${{ hashFiles('Recomp-Framework/win32/llvm.mk') }}
-
-      - name: Build the compiler
-        if: steps.llvm.outputs.cache-hit != 'true'
+      # clang and lld of Alyx-ML's release: the same LLVM $LLVM_VERSION, built with the same llvm.mk. Compiling them takes over an hour
+      - name: The compiler
         run: |
-          file="llvm-project-$LLVM_VERSION.src.tar.xz"
-          curl -fsSL -o "$RUNNER_TEMP/$file" "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$file"
-          echo "$LLVM_SHA256  $RUNNER_TEMP/$file" | shasum -a 256 -c
-          d="llvm-project-$LLVM_VERSION.src"
-          tar -xf "$RUNNER_TEMP/$file" -C Recomp-Framework/third_party \
-              "$d/llvm" "$d/clang" "$d/lld" "$d/cmake" "$d/third-party" "$d/libc" "$d/libunwind/include"
-          rm "$RUNNER_TEMP/$file"
-          make -C CoC-Recomp llvm
-
-      - name: Save the compiler
-        if: steps.llvm.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            CoC-Recomp/build/llvm
-            Recomp-Framework/third_party/llvm-project-${{ env.LLVM_VERSION }}.src/llvm/LICENSE.TXT
-          key: ${{ steps.llvm.outputs.cache-primary-key }}
+          curl -fsSL -o "$RUNNER_TEMP/release.zip" "https://github.com/Alyx-ML/Call-of-Cthulhu-Dark-Corners-of-the-Earth-MacOS-Metal/releases/download/v1.6.0/Call.of.Cthulhu.DCoTE.zip"
+          echo "f3bf3dd48b078539b97acaf002b51b223801eae704f8f35c65082b2360129a38  $RUNNER_TEMP/release.zip" | shasum -a 256 -c
+          ditto -x -k "$RUNNER_TEMP/release.zip" "$RUNNER_TEMP/release"
+          app=$(find "$RUNNER_TEMP/release" -name "*.app" -maxdepth 2 | head -1)
+          ls "$app/Contents/Helpers" "$app/Contents/Resources" "$app/Contents/Resources/conversion/clang/include" "$app/Contents/Resources/licenses"
+          out=CoC-Recomp/build/llvm
+          mkdir -p $out/bin $out/lib/clang/23/include "Recomp-Framework/third_party/llvm-project-$LLVM_VERSION.src/llvm"
+          cp "$app/Contents/Helpers/llvm" $out/bin/llvm
+          cp "$app/Contents/Resources/conversion/clang/include/"* $out/lib/clang/23/include/
+          cp "$app/Contents/Resources/licenses/LLVM"* "Recomp-Framework/third_party/llvm-project-$LLVM_VERSION.src/llvm/LICENSE.TXT"
+          $out/bin/llvm clang --version | grep "version $LLVM_VERSION"
 
       - name: Other sources
         run: |
