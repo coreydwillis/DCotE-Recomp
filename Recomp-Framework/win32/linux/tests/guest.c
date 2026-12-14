@@ -100,16 +100,19 @@ static int window(void) {
 static IDirect3DDevice9 *device;
 static D3DPRESENT_PARAMETERS pp;
 static DWORD pixel(int px, int py) {
-    IDirect3DSurface9 *back = NULL, *copy = NULL;
+    IDirect3DSurface9 *back = NULL, *copy = NULL, *plain = NULL;   // plain: one sample for each pixel
     D3DLOCKED_RECT lock;
     DWORD v = 1;
     IDirect3DDevice9_GetRenderTarget(device, 0, &back);
     IDirect3DDevice9_CreateOffscreenPlainSurface(device, pp.BackBufferWidth, pp.BackBufferHeight, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &copy, NULL);
-    if (back && copy && SUCCEEDED(IDirect3DDevice9_GetRenderTargetData(device, back, copy)) &&
+    IDirect3DDevice9_CreateRenderTarget(device, pp.BackBufferWidth, pp.BackBufferHeight, D3DFMT_X8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &plain, NULL);
+    if (back && copy && plain && SUCCEEDED(IDirect3DDevice9_StretchRect(device, back, NULL, plain, NULL, D3DTEXF_NONE)) &&
+        SUCCEEDED(IDirect3DDevice9_GetRenderTargetData(device, plain, copy)) &&
         SUCCEEDED(IDirect3DSurface9_LockRect(copy, &lock, NULL, D3DLOCK_READONLY))) {
         v = ((DWORD *)((char *)lock.pBits + py * lock.Pitch))[px] & 0xFFFFFF;
         IDirect3DSurface9_UnlockRect(copy);
     }
+    if (plain) IDirect3DSurface9_Release(plain);
     if (copy) IDirect3DSurface9_Release(copy);
     if (back) IDirect3DSurface9_Release(back);
     return v;
@@ -171,6 +174,30 @@ static int graphics_brightness(void) {
     say(hex); say("\r\n");
     return shown == 0x804040;
 }
+// 4x MSAA: an edge has colors between those of the triangle and of the background, also after the brightness pass
+static int graphics_smooth(void) {
+    static const Vertex v[3] = {{100, 100, 0.5f, 1, 0xFFFF0000}, {500, 100, 0.5f, 1, 0xFFFF0000}, {100, 400, 0.5f, 1, 0xFFFF0000}};
+    static D3DGAMMARAMP ramp;
+    if (!device) return 0;
+    for (int i = 0; i < 256; i++) ramp.red[i] = ramp.green[i] = ramp.blue[i] = (WORD)((i / 2) << 8);
+    IDirect3DDevice9_SetGammaRamp(device, 0, 0, &ramp);
+    pp.BackBufferWidth = 640; pp.BackBufferHeight = 480; pp.MultiSampleType = D3DMULTISAMPLE_4_SAMPLES;
+    if (FAILED(IDirect3DDevice9_Reset(device, &pp)) || pp.MultiSampleType != D3DMULTISAMPLE_4_SAMPLES) return 0;
+    IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF0000FF, 1.0f, 0);
+    IDirect3DDevice9_BeginScene(device);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
+    IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    IDirect3DDevice9_DrawPrimitiveUP(device, D3DPT_TRIANGLELIST, 1, v, sizeof(Vertex));
+    IDirect3DDevice9_EndScene(device);
+    if (FAILED(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL))) return 0;
+    int between = 0;
+    for (unsigned x = 290; x < 310; x++) {
+        DWORD red = pixel(x, 250) >> 16 & 255;
+        between += red > 5 && red < 122;
+    }
+    return between && pixel(150, 150) == 0x7F0000 && pixel(600, 450) == 0x00007F;
+}
 // a full-screen game asks for 60 Hz: 60 pictures take about a second
 static int graphics_pace(void) {
     if (!device) return 0;
@@ -196,6 +223,7 @@ void start(void) {
     check("60 pictures a second", graphics_pace());
     check("a pointer on a wide screen", graphics_pointer());
     check("brightness", graphics_brightness());
+    check("anti-aliasing", graphics_smooth());
     say(failed ? "failed\r\n" : "passed\r\n");
     CloseHandle(out);
     ExitProcess((UINT)failed);

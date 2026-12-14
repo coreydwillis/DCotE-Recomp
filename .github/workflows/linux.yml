@@ -32,6 +32,7 @@ jobs:
         timeout-minutes: 12
         run: |
           printf 'Acquire::Retries "3";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\n' | sudo tee /etc/apt/apt.conf.d/99timeout
+          sudo rm -f /etc/apt/sources.list.d/microsoft*   # not needed here, and sometimes it refuses runners
           timeout 120 sudo apt-get update -q || sudo apt-get update -q
           # the second part is for SDL 3: the window systems, sound systems and controllers that it finds at run time
           sudo apt-get install -qy --no-install-recommends clang lld make cmake ninja-build nasm pkg-config xvfb zstd gcc-mingw-w64-i686 \
