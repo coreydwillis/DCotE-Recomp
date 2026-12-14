@@ -487,13 +487,12 @@ void wsi_display(uint32_t *w, uint32_t *h, uint32_t *mhz) { int a, b; rt_cocoa_s
 
 typedef IDirect3D9 *(WINAPI *PFN_Create9)(UINT);
 
-bool readable(const std::string &p) { return access(p.c_str(), R_OK) == 0; }
-
 // The Vulkan driver: KosmicKrisp built by `make kosmickrisp` (<exe dir>/kosmickrisp in a dev build; in an app
 // bundle the ICD json is in Contents/Resources/kosmickrisp and the driver + loader in Contents/Frameworks/kosmickrisp).
 // VK_DRIVER_FILES / VK_ICD_FILENAMES set by the user win.
-void setup_vulkan() {
 #ifndef __linux__
+bool readable(const std::string &p) { return access(p.c_str(), R_OK) == 0; }
+void setup_vulkan() {
     std::string exe = rt_exe_dir;
     const char *vars[] = {"VK_DRIVER_FILES", "VK_ICD_FILENAMES"};
     bool user_icd = getenv(vars[0]) || getenv(vars[1]);
@@ -509,13 +508,15 @@ void setup_vulkan() {
         return;
     }
     if (!user_icd) rt_log("[d3d9] no bundled KosmicKrisp (make kosmickrisp); using the system's Vulkan drivers");
-#endif
 }
+#endif
 
 PFN_Create9 load_backend() {
     static PFN_Create9 create;
     if (create) return create;
+#ifndef __linux__
     setup_vulkan();
+#endif
     // DXVK's logs and caches go to the app's data folder, never the game's (the working directory)
     std::string logs = std::string(rt_data_dir) + "/dxvk";
     mkdir(logs.c_str(), 0755);
