@@ -21,6 +21,7 @@ For a crash, attach `game.log` and `convert.log` from the data folder:
 |---|---|
 | macOS | `~/Library/Application Support/DCoTE Recomp` |
 | Linux | `~/.local/share/dcote-recomp` |
+| SteamOS and Bazzite (Flatpak) | `~/.var/app/io.github.coreydwillis.DCoTELauncher/data/dcote-recomp` |
 
 ## Submit a Pull Request
 
