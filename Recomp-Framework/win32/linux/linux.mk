@@ -99,5 +99,9 @@ test: $(OUT)/run $(OUT)/test/guest.exe $(OUT)/test/audio $(OUT)/test/xml $(OUT)/
 	RT_HEADLESS=1 RT_MUTE=1 RT_VERBOSE=1 RT_INPUT=1:W timeout 90 $(OUT)/run $(OUT)/test/conversion $(LLVM)/bin $(OUT)/test/guest.exe; \
 	    echo "exit status $$?"; cat $(OUT)/test/results.txt
 	grep -q passed $(OUT)/test/results.txt
+	# without a graphics driver the player gets the reason
+	VK_DRIVER_FILES=/nowhere.json RT_HEADLESS=1 RT_MUTE=1 timeout 90 $(OUT)/run $(OUT)/test/conversion $(LLVM)/bin $(OUT)/test/guest.exe \
+	    > $(OUT)/test/no-vulkan.log 2>&1; echo "exit status $$?"; tail -n 5 $(OUT)/test/no-vulkan.log
+	grep -q 'fatal: The game needs a graphics driver with Vulkan' $(OUT)/test/no-vulkan.log
 
 .PHONY: all app test
