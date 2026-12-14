@@ -140,13 +140,21 @@ CSHIM(crt_mbstowcs) {
 static _Thread_local uint32_t rand_state = 1;
 CSHIM(crt_rand) { rand_state = rand_state * 214013u + 2531011u; return (rand_state >> 16) & 0x7FFF; }
 typedef struct { CPU *c; uint32_t cmp; } QCtx;
+#ifdef __linux__
+static int q_thunk(const void *a, const void *b, void *ctx) {   // the order of glibc
+#else
 static int q_thunk(void *ctx, const void *a, const void *b) {
+#endif
     QCtx *q = ctx; uint32_t args[2] = {H2G(a), H2G(b)};
     return (int32_t)guest_call(q->c, q->cmp, 2, args);
 }
 CSHIM(crt_qsort) {
     QCtx q = {c, ARG(3)};
+#ifdef __linux__
+    if (ARG(1) > 1) qsort_r(G2H(ARG(0)), ARG(1), ARG(2), q_thunk, &q);
+#else
     if (ARG(1) > 1) qsort_r(G2H(ARG(0)), ARG(1), ARG(2), &q, q_thunk);
+#endif
     return 0;
 }
 

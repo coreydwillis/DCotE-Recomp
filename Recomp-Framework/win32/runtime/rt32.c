@@ -10,7 +10,9 @@
 #include <dlfcn.h>
 #include <sys/ucontext.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
+#endif
 
 int rt_verbose;
 int rt_headless;   // no window on screen, no activation: the app stays in the background and the guest sees itself active
@@ -54,6 +56,7 @@ void rt_fatal_alert(const char *text) {
     else snprintf(msg, sizeof msg, "%s", text);
     char head[300];
     snprintf(head, sizeof head, "%s stopped because of an error", rt_game.name ? rt_game.name : "The game");
+#ifdef __APPLE__
     CFStringRef h = CFStringCreateWithCString(NULL, head, kCFStringEncodingUTF8);
     CFStringRef m = CFStringCreateWithCString(NULL, msg, kCFStringEncodingUTF8);
     if (h && m) {
@@ -64,6 +67,9 @@ void rt_fatal_alert(const char *text) {
     } else fprintf(stderr, "[rt] the error alert was not shown (the text is not UTF-8, or out of memory)\n");
     if (h) CFRelease(h);
     if (m) CFRelease(m);
+#else
+    if (!rt_host_alert(head, msg)) fprintf(stderr, "[rt] the error message was not shown\n");
+#endif
 }
 void rt_fatal(const char *fmt, ...) {
     char msg[1024];
@@ -365,7 +371,7 @@ void cpu_cpuid(CPU *c) {
         break;                             // FPU TSC CX8 CMOV CLFSH MMX FXSR SSE SSE2 (no SSE4/AVX: the translator doesn't do them)
     case 0x80000000: a = 0x80000004; break;
     case 0x80000002: case 0x80000003: case 0x80000004: {
-        static const char brand[48] = "Apple Silicon (recompiled)";
+        static const char brand[48] = "Recompiled";
         const uint32_t *w = (const uint32_t *)(brand + 16 * (leaf - 0x80000002));
         a = w[0]; b = w[1]; cc = w[2]; d = w[3];
         break;
@@ -480,7 +486,13 @@ static void crash_handler(int sig, siginfo_t *si, void *uc) {
     if (fa >= GUEST_BASE && fa < GUEST_BASE + (1ull << 32)) fprintf(stderr, " (guest 0x%x)", (uint32_t)(fa - GUEST_BASE));
     fprintf(stderr, "\n");
     // the interrupted instruction (backtrace() starts at its caller when it has no frame record)
+#ifdef __APPLE__
     uintptr_t pc = (uintptr_t)((ucontext_t *)uc)->uc_mcontext->__ss.__pc;
+#elif defined(__x86_64__)
+    uintptr_t pc = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
+#else
+    uintptr_t pc = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.pc;
+#endif
     Dl_info di;
     if (dladdr((void *)pc, &di) && di.dli_sname) fprintf(stderr, "[rt]   host pc %p = %s+%lu\n", (void *)pc, di.dli_sname, (unsigned long)(pc - (uintptr_t)di.dli_saddr));
     else fprintf(stderr, "[rt]   host pc %p\n", (void *)pc);
