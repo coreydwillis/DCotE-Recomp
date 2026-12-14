@@ -49,7 +49,6 @@ const CocCfgKey coc_cfg_keys[] = {
     CHEAT("unlock_cinematics", cinematics),
     CHEAT("unlock_bonus_content", bonus),
     CHEAT("extended_end_movie", end_movie),
-    CHEAT("no_film_effects", no_film),
     CHEAT("debug_menu", debug_menu),
     CHEAT("dev_continue", dev_continue),
     CHEAT("start_in_fly_mode", fly),

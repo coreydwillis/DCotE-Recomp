@@ -40,7 +40,7 @@ typedef struct CocCfg {
     int32_t body_fade;              // seconds; -1: the game's own timing; 0: bodies stay
     int32_t loading;                // seconds; -1: until a button is pressed; 0: the game's own timing
     // cheats
-    int32_t god, ammo, weapons, escape_time, difficulty, cinematics, bonus, end_movie, no_film, debug_menu, dev_continue,
+    int32_t god, ammo, weapons, escape_time, difficulty, cinematics, bonus, end_movie, debug_menu, dev_continue,
             fly, reach_arm, start_map;
 } CocCfg;
 extern CocCfg coc_cfg;
