@@ -3,7 +3,7 @@
 #
 # Needs clang, lld, pkg-config, SDL 3, FFmpeg's libraries, Capstone (capstone.mk), MinGW for the test program, and DXVK's
 # build for Linux: DXVK is its folder, with include/dxvk and lib.
-DXVK   ?= ../../dxvk
+DXVK   ?= ../../dxvk/usr
 BUILD  ?= build
 CC      = clang
 MINGW  ?= i686-w64-mingw32-gcc

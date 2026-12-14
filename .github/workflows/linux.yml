@@ -42,7 +42,6 @@ jobs:
           curl -fsSL -o dxvk.tar.gz "https://github.com/doitsujin/dxvk/releases/download/v$DXVK_VERSION/dxvk-native-$DXVK_VERSION-steamrt-sniper.tar.gz"
           echo "$DXVK_SHA256  dxvk.tar.gz" | sha256sum -c
           mkdir dxvk && tar -xf dxvk.tar.gz -C dxvk
-          find dxvk | grep -v i386 | head -60
       - name: Build the runtime
         working-directory: Recomp-Framework/win32
         run: make -k -j"$(nproc)" -f linux/linux.mk all
