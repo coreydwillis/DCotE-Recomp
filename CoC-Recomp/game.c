@@ -10,6 +10,7 @@
 #include "convert32.h"
 #include "enhance.h"
 #include "fixes.h"
+#include "multiplayer.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -232,6 +233,14 @@ int main(int argc, char **argv) {
     else snprintf(rt_data_dir, sizeof rt_data_dir, "%s/.local/share/dcote-recomp", home);
     for (char *p = rt_data_dir + 1; (p = strchr(p, '/')); p++) { *p = 0; mkdir(rt_data_dir, 0700); *p = '/'; }
 #endif
+    int multiplayer = coc_mp_configure();
+    if (multiplayer < 0) return start_error("The multiplayer LAN session or 01 House arena bundle is invalid.");
+    if (multiplayer) {
+        const char *profile = getenv("DCOTE_MP_PROFILE");
+        if (!profile || profile[0] != '/' || strlen(profile) >= sizeof rt_data_dir)
+            return start_error("Choose an isolated multiplayer profile folder.");
+        strcpy(rt_data_dir, profile);
+    }
     if (mkdir(rt_data_dir, 0755) != 0 && errno != EEXIST) return start_error("can't create %s: %s", rt_data_dir, strerror(errno));
     if (argc == 3 && !strcmp(argv[1], "--prepare")) return prepare(argv[2]);
     rt_log_file("game.log");
