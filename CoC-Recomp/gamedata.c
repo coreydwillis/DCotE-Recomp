@@ -5,6 +5,7 @@
 // The offsets of the XMLs and of the scripts come from DCoTEHook, DCoTEPatch and CoCFix: CREDITS.md of the launcher.
 #include "rt32.h"
 #include "fixes.h"
+#include "xmltext.h"
 #include <ctype.h>
 #include <strings.h>
 #include <string.h>
@@ -73,39 +74,6 @@ static uint32_t xml_length(uint32_t at, uint32_t range, uint32_t lead) {
         if (rd32(at + ((l + lead + 3) & ~3u) - lead) == l + lead) return l;
     return 0;
 }
-// the first element of the text (after comments) is <root
-static int xml_root_is(const char *t, size_t n, const char *root) {
-    size_t i = 0, k = strlen(root);
-    while (i + 4 <= n) {
-        if (!memcmp(t + i, "<!--", 4)) {
-            for (i += 4; i + 3 <= n && memcmp(t + i, "-->", 3); i++) { }
-            i += 3;
-        } else if (t[i] == '<') return i + 1 + k <= n && !memcmp(t + i + 1, root, k);
-        else i++;
-    }
-    return 0;
-}
-// The game reads its settings line by line into 1024 bytes without a check, and stops at the first empty line: the text
-// gets the length of the game's own with lines of spaces, and empty lines get a space.
-static int xml_fit(char *t, size_t size, size_t len) {
-    size_t line = 0;
-    while (size && strchr(" \t\r\n", t[size - 1])) size--;
-    for (size_t i = size; i < len; i++) t[i] = (i - size) % 100 == 99 ? '\n' : ' ';
-    for (size_t i = 0; i < len; i++) {
-        if (t[i] != '\n') continue;
-        if (i == line) {
-            if (!i) { t[i] = ' '; continue; }
-            t[i - 1] = ' ';
-        }
-        line = i + 1;
-    }
-    line = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (t[i] == '\n') line = i + 1;
-        else if (i - line >= 1022) return 0;
-    }
-    return 1;
-}
 static void import_xmls(void) {
     for (size_t i = 0; i < sizeof xmls / sizeof xmls[0]; i++) {
         char rel[64], path[1300];
@@ -120,37 +88,13 @@ static void import_xmls(void) {
         fclose(f);
         if (!buf || !size || size > len) rt_log("[mods] %s skipped: the game has room for %u bytes", rel, len);
         else if (!xml_root_is(buf, size, xmls[i].root)) rt_log("[mods] %s skipped: it does not start with <%s>", rel, xmls[i].root);
-        else if (!xml_fit(buf, size, len)) rt_log("[mods] %s skipped: it has a line of more than 1022 characters", rel);
+        else if (!xml_fit(buf, size, len)) rt_log("[mods] %s skipped: the game cannot read a text like this (a very long line, or 128 characters between two tags)", rel);
         else { memcpy(G2H(at), buf, len); rt_log("[mods] %s loaded (%zu of %u bytes)", rel, size, len); }
         free(buf);
     }
 }
 
 // ---- values in the settings XML ----
-static char *find_tag(char *at, char *end, const char *tag) {
-    size_t n = strlen(tag);
-    while (at < end && (at = memchr(at, '<', (size_t)(end - at)))) {
-        if (end - at >= 4 && !memcmp(at, "<!--", 4)) {
-            for (at += 4; end - at >= 3 && memcmp(at, "-->", 3); at++) { }
-            if (end - at < 3) return NULL;
-            at += 3;
-        } else if ((size_t)(end - at) >= n && !memcmp(at, tag, n)) return at;
-        else at++;
-    }
-    return NULL;
-}
-static char *find_value(char *start, char *end, const char *tag, size_t *width) {
-    char open[48], close[48];
-    snprintf(open, sizeof open, "<%s>", tag);
-    snprintf(close, sizeof close, "</%s>", tag);
-    char *v = find_tag(start, end, open);
-    if (!v) return NULL;
-    v += strlen(open);
-    char *next = memchr(v, '<', (size_t)(end - v));
-    if (!next || (size_t)(end - next) < strlen(close) || memcmp(next, close, strlen(close))) return NULL;
-    *width = (size_t)(next - v);
-    return v;
-}
 static void set_value(int on, char *start, char *end, const char *parent, const char *tag, char value) {
     size_t width = 0;
     if (!on) return;
@@ -173,6 +117,9 @@ static void settings_xml(void) {
     uint32_t at = BASE + xmls[0].start, len = xml_length(at, xmls[0].range, 0);
     char *s = G2H(at), *end = s + len;
     if (!len || !xml_root_is(s, len, xmls[0].root)) { rt_log("[fixes] the game's settings are different: cheats and intro videos are skipped"); return; }
+    char *own = malloc(len);
+    if (!own) return;
+    memcpy(own, s, len);
     set_value(coc_cfg.god, s, end, NULL, "GodMode", '1');
     set_value(coc_cfg.debug_menu, s, end, NULL, "AllowDebugMenu", '1');
     set_value(coc_cfg.dev_continue, s, end, NULL, "ReleaseMode", '0');
@@ -186,26 +133,13 @@ static void settings_xml(void) {
     bonus_on = coc_cfg.bonus && black && w && *black == '1';
     if (coc_cfg.bonus && !bonus_on) rt_log("[cheats] bonus content skipped: the settings are different");
 
-    // The intro videos, in a list for each language: <Video>name.xmv</Video>, and <VideoNoSkip> for one that a key does
-    // not skip. When all are skipped the game skips its list itself (coc_enh_skip_intro).
-    static const struct { int bit; const char *name; } intros[] = {
-        {INTRO_LEGAL, "legal"}, {INTRO_BETH_LOGO, "beth_logo"}, {INTRO_HF_LOGO, "hf_logo"},
-        {INTRO_WARNING, "warning"}, {INTRO_COC_LOGO, "cocdcote_logo"}};
-    static const char *const tags[] = {"Video", "VideoNoSkip"}, *const languages[] = {"", "_french", "_german"};
-    if (coc_cfg.intros == INTRO_ALL) return;
-    for (size_t i = 0; i < sizeof intros / sizeof intros[0]; i++)
-        for (int l = 0; l < 3; l++) for (int t = 0; t < 2; t++) {
-            char entry[96], with[96], *e = s;
-            int skip = (coc_cfg.intros & intros[i].bit) != 0;
-            if (!skip && !(t == 1 && coc_cfg.legal_skip)) continue;
-            snprintf(entry, sizeof entry, "<%s>%s%s.xmv</%s>", tags[t], intros[i].name, languages[l], tags[t]);
-            snprintf(with, sizeof with, "<Video>%s%s.xmv</Video>", intros[i].name, languages[l]);
-            while ((e = find_tag(e, end, entry))) {
-                memset(e, ' ', strlen(entry));
-                if (!skip) memcpy(e, with, strlen(with));
-                e += strlen(entry);
-            }
-        }
+    if (coc_cfg.intros != INTRO_ALL) skip_intros(s, end, coc_cfg.intros, coc_cfg.legal_skip);
+    if (!xml_safe(s, len)) {          // never a text that stops the game
+        memcpy(s, own, len);
+        bonus_on = 0;
+        rt_log("[fixes] the changes of the settings are skipped: the game could not read them");
+    }
+    free(own);
 }
 
 // ---- cheats in the code (patches.txt) ----
