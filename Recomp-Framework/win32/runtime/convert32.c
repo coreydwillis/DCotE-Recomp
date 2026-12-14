@@ -48,6 +48,16 @@ static int args_add(Args *a, const char *s) {
     a->v[a->n] = NULL;
     return 1;
 }
+// the program of a command: on macOS the app has clang and lld in one binary (`llvm clang`), on Linux in one folder
+static int args_tool(Args *a, const char *llvm, const char *tool) {
+#ifdef __APPLE__
+    return args_add(a, llvm) && args_add(a, tool);
+#else
+    char p[PATH_LEN];
+    int r = snprintf(p, sizeof p, "%s/%s", llvm, tool);
+    return r > 0 && (size_t)r < sizeof p && args_add(a, p);
+#endif
+}
 static void args_free(Args *a) {
     for (size_t i = 0; i < a->n; i++) free(a->v[i]);
     free(a->v);
@@ -117,7 +127,7 @@ static void log_tail(const char *path, char *out, size_t n) {
 typedef struct {
     Args args;            // the command (args.v[0]: the program)
     char log[PATH_LEN];   // stdout and stderr of the process
-    const char *name;     // for the error message
+    const char *name, *tool;   // for the error message: the file, and the program
     pid_t pid;
     uint64_t start;       // clock_gettime_nsec_np(CLOCK_UPTIME_RAW) at the start of the process
 } Job;
@@ -160,8 +170,8 @@ static int job_result(Job *j, int st, char *why, size_t n) {
     if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return 1;
     char tail[400];
     log_tail(j->log, tail, sizeof tail);
-    if (WIFSIGNALED(st)) snprintf(why, n, "%s: %s stopped (signal %d). %s", j->name, j->args.v[1], WTERMSIG(st), tail);
-    else snprintf(why, n, "%s: %s failed (status %d). %s", j->name, j->args.v[1], WIFEXITED(st) ? WEXITSTATUS(st) : -1, tail);
+    if (WIFSIGNALED(st)) snprintf(why, n, "%s: %s stopped (signal %d). %s", j->name, j->tool, WTERMSIG(st), tail);
+    else snprintf(why, n, "%s: %s failed (status %d). %s", j->name, j->tool, WIFEXITED(st) ? WEXITSTATUS(st) : -1, tail);
     return 0;
 }
 
@@ -212,7 +222,7 @@ static int run_jobs(Job *jobs, size_t njobs, size_t maxpar, Range rg, char *why,
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         for (size_t i = 0; i < next && ok; i++)
             if (jobs[i].pid > 0 && now > jobs[i].start && (now - jobs[i].start) / 1000000000ull > PROCESS_TIMEOUT_S) {
-                snprintf(why, n, "%s: %s did not finish in %d minutes", jobs[i].name, jobs[i].args.v[1], PROCESS_TIMEOUT_S / 60);
+                snprintf(why, n, "%s: %s did not finish in %d minutes", jobs[i].name, jobs[i].tool, PROCESS_TIMEOUT_S / 60);
                 ok = 0;
             }
     }
@@ -259,6 +269,7 @@ static void remove_others(const W32Convert *c, const char *converted, const char
     closedir(d);
 }
 
+#ifdef __APPLE__
 // Copies the compiler of the app to dst (the work folder) with read and write: the copy has the bytes and the
 // signature of the app's binary but no extended attributes, so it has no quarantine attribute of a download. The
 // player approved the app at its first start; the conversion runs this copy.
@@ -284,6 +295,7 @@ static int copy_tool(const char *src, const char *dst, char *why, size_t n) {
     if (close(out) != 0 && ok) { snprintf(why, n, "%s: %s", dst, strerror(errno)); ok = 0; }
     return ok;
 }
+#endif
 
 static int code_name_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
@@ -311,9 +323,13 @@ int w32_convert(const W32Convert *c, char *why, size_t n) {
     if (mkdir(obj, 0755) != 0) { snprintf(why, n, "%s: %s", obj, strerror(errno)); goto out; }
 
     // 1. translate
+#ifdef __APPLE__
     char tool[PATH_LEN];
     if (!path_join(tool, sizeof tool, work, "llvm")) { snprintf(why, n, "the data folder path is too long"); goto out; }
     if (!copy_tool(c->llvm, tool, why, n)) goto out;
+#else
+    const char *tool = c->llvm;
+#endif
     char provided[PATH_LEN], patches[PATH_LEN], native[PATH_LEN];
     if (!path_join(provided, sizeof provided, c->conv_dir, "provided.txt") || !path_join(patches, sizeof patches, c->conv_dir, "patches.txt") ||
         !path_join(native, sizeof native, c->conv_dir, "native.txt")) { snprintf(why, n, "the app path is too long"); goto out; }
@@ -374,7 +390,8 @@ int w32_convert(const W32Convert *c, char *why, size_t n) {
             snprintf(why, n, "the data folder path is too long"); goto out;
         }
         j->name = names[i];
-        int ok = args_add(&j->args, tool) && args_add(&j->args, "clang") && args_add(&j->args, "-resource-dir") && args_add(&j->args, resdir);
+        j->tool = "clang";
+        int ok = args_tool(&j->args, tool, j->tool) && args_add(&j->args, "-resource-dir") && args_add(&j->args, resdir);
         for (size_t k = 0; k < cflags.n && ok; k++) ok = args_add(&j->args, cflags.v[k]);
         ok = ok && args_add(&j->args, "-isystem") && args_add(&j->args, geninc) && args_add(&j->args, "-I") && args_add(&j->args, rtinc) &&
              args_add(&j->args, "-c") && args_add(&j->args, src) && args_add(&j->args, "-o") && args_add(&j->args, o);
@@ -386,15 +403,27 @@ int w32_convert(const W32Convert *c, char *why, size_t n) {
     // 3. link
     {
         Job *j = &jobs[njobs++];
-        char tbd[PATH_LEN], bundle[PATH_LEN];
+        char bundle[PATH_LEN];
         j->name = "the game bundle";
-        if (!path_join(tbd, sizeof tbd, c->conv_dir, "libSystem.tbd") || !path_join(bundle, sizeof bundle, work, "game.bundle") ||
+#ifdef __APPLE__
+        char tbd[PATH_LEN];
+        j->tool = "ld64.lld";
+        if (!path_join(tbd, sizeof tbd, c->conv_dir, "libSystem.tbd")) { snprintf(why, n, "the data folder path is too long"); goto out; }
+#else
+        j->tool = "ld.lld";
+#endif
+        if (!path_join(bundle, sizeof bundle, work, "game.bundle") ||
             !path_join(j->log, sizeof j->log, work, "link.log")) { snprintf(why, n, "the data folder path is too long"); goto out; }
-        int ok = args_add(&j->args, tool) && args_add(&j->args, "ld64.lld");
+        int ok = args_tool(&j->args, tool, j->tool);
         for (size_t k = 0; k < ldflags.n && ok; k++) ok = args_add(&j->args, ldflags.v[k]);
+#ifdef __APPLE__
         ok = ok && args_add(&j->args, "-bundle_loader") && args_add(&j->args, c->loader);
+#endif
         for (size_t i = 0; i < njobs - 1 && ok; i++) ok = args_add(&j->args, jobs[i].args.v[jobs[i].args.n - 1]);   // the objects
-        ok = ok && args_add(&j->args, tbd) && args_add(&j->args, "-o") && args_add(&j->args, bundle);
+#ifdef __APPLE__
+        ok = ok && args_add(&j->args, tbd);
+#endif
+        ok = ok && args_add(&j->args, "-o") && args_add(&j->args, bundle);
         if (!ok) { snprintf(why, n, "out of memory"); goto out; }
         Range lr = {c, P_COMPILE, 1.0};
         if (!run_jobs(j, 1, 1, lr, why, n)) goto out;

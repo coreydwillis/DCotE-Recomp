@@ -134,7 +134,11 @@ static int ensure_game_code(const char *exe, void (*progress)(void *ctx, double 
     if (access(bundle, R_OK) == 0) return 1;
     if (!app_paths(loader, contents, why, n)) return 0;
     snprintf(conv, sizeof conv, "%s/Resources/conversion", contents);
+#ifdef __APPLE__
     snprintf(llvm, sizeof llvm, "%s/Helpers/llvm", contents);
+#else
+    snprintf(llvm, sizeof llvm, "%s/Helpers", contents);
+#endif
     int r = snprintf(logp, sizeof logp, "%s/convert.log", rt_data_dir);
     FILE *log = r > 0 && (size_t)r < sizeof logp ? fopen(logp, "w") : NULL;   // the messages, for a report of a problem
     W32Convert c = {0};
@@ -191,7 +195,7 @@ static int start_error(const char *fmt, ...) {
 
 static void print_progress(void *ctx, double done) {
     int *last = ctx, pct = (int)(done * 100);
-    if (pct / 10 != *last / 10 || pct == 100) { fprintf(stderr, "setting up the game for this Mac: %d%%\n", pct); *last = pct; }
+    if (pct / 10 != *last / 10 || pct == 100) { fprintf(stderr, "setting up the game: %d%%\n", pct); *last = pct; }
 }
 
 int main(int argc, char **argv) {
@@ -204,11 +208,18 @@ int main(int argc, char **argv) {
     rt_game.docs_dir = "C:\\Users\\Player\\Documents";
     rt_game.steam_app_id = 0;
 
-    // saves, settings and the registry: ~/Library/Application Support/DCoTE Recomp (the launcher writes the settings
-    // file there)
+    // saves, settings and the registry: ~/Library/Application Support/DCoTE Recomp, or ~/.local/share/dcote-recomp on
+    // Linux (the launcher writes the settings file there)
     const char *home = getenv("HOME");
     if (!home || !*home) return start_error("HOME is not set");
+#ifdef __APPLE__
     snprintf(rt_data_dir, sizeof rt_data_dir, "%s/Library/Application Support/DCoTE Recomp", home);
+#else
+    const char *data = getenv("XDG_DATA_HOME");
+    if (data && *data == '/') snprintf(rt_data_dir, sizeof rt_data_dir, "%s/dcote-recomp", data);
+    else snprintf(rt_data_dir, sizeof rt_data_dir, "%s/.local/share/dcote-recomp", home);
+    for (char *p = rt_data_dir + 1; (p = strchr(p, '/')); p++) { *p = 0; mkdir(rt_data_dir, 0700); *p = '/'; }
+#endif
     if (mkdir(rt_data_dir, 0755) != 0 && errno != EEXIST) return start_error("can't create %s: %s", rt_data_dir, strerror(errno));
     if (argc == 3 && !strcmp(argv[1], "--prepare")) return prepare(argv[2]);
     rt_log_file("game.log");
@@ -241,7 +252,7 @@ int main(int argc, char **argv) {
     char id[17], bundle[2048], why[1400];
     int last = -10;
     if (!ensure_game_code(image, print_progress, &last, NULL, why, sizeof why)) {
-        return start_error("The game could not be set up for this Mac: %s", why);
+        return start_error("The game could not be set up for this computer: %s", why);
     }
     if (!conv_id(id, why, sizeof why)) return start_error("can't read the conversion ID: %s", why);
     if (!bundle_path(id, bundle, sizeof bundle)) return start_error("the data folder path is too long");

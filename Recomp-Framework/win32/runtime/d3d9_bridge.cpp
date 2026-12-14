@@ -527,6 +527,7 @@ PFN_Create9 load_backend() {
     std::vector<std::string> tries;
     if (path) tries.push_back(path);
 #ifdef __linux__
+    tries.push_back(std::string(rt_exe_dir) + "/../lib/libdxvk_d3d9.so.0");
     tries.push_back(std::string(rt_exe_dir) + "/libdxvk_d3d9.so.0");
     tries.push_back("libdxvk_d3d9.so.0");
     setenv("DXVK_WSI_DRIVER", "SDL3", 1);   // host_sdl.c

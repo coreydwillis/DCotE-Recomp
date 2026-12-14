@@ -1,68 +1,91 @@
-# The win32 target on Linux. So far: the runtime, and a test that translates and runs a small Windows
-# program. From this folder's parent: make -f linux/linux.mk test
+# DCoTE Recomp for Linux, from the folder win32:
+#   linux/deps.sh ../../deps          SDL 3, FFmpeg, DXVK, and the compiler of the app
+#   make -f linux/linux.mk app        the app: build/linux/DCoTE_Recomp
+#   make -f linux/linux.mk test       converts and runs a small Windows program (it needs no game)
 #
-# Needs clang, lld, pkg-config, SDL 3, FFmpeg's libraries, Capstone (capstone.mk), MinGW for the test program, and DXVK's
-# build for Linux: DXVK is its folder, with include/dxvk and lib.
-DXVK   ?= ../../dxvk/usr
+# Needs clang, lld, pkg-config, and MinGW for the test. Capstone is in ../third_party (capstone.mk).
 BUILD  ?= build
+DEPS   ?= ../../deps
+GAME   ?= ../../CoC-Recomp
 CC      = clang
 MINGW  ?= i686-w64-mingw32-gcc
-W32     = .
-ARCH    =
-PKGS    = sdl3 libavformat libavcodec libswscale libswresample libavutil
 OUT     = $(BUILD)/linux
+APP     = $(OUT)/DCoTE_Recomp
+LLVM    = $(DEPS)/llvm
+LLVM_RESOURCE = $(LLVM)/lib/clang/23
 
-CFLAGS  = -O1 -g -fPIC -Wall -Wextra -Wno-unused-parameter -DRT_GAME_LIBRARY -include linux/compat.h -Ilinux/include -Iruntime \
-          $(shell pkg-config --cflags $(PKGS))
-# the same flags as on the player's Mac (win32.mk GEN_FLAGS), for the processor of this computer
-GEN_CFLAGS = -O2 -fPIC -nostdlibinc -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-label -Wno-parentheses-equality \
-             -Wno-tautological-constant-out-of-range-compare -isystem gen_include -Iruntime
-LIBS    = $(shell pkg-config --libs $(PKGS)) -lm -ldl -lpthread
-
-RUNTIME = rt32 imports kernel32 crt user32 misc registry com32 dinput8 steam32 wmvcore xaudio2_9 fmodex dshow d3dx9
-HOST    = host_sdl audio_sdl paths
-OBJ     = $(RUNTIME:%=$(OUT)/%.o) $(HOST:%=$(OUT)/%.o) $(OUT)/d3d9_bridge.o
-
-all: $(OUT)/run
-$(OUT)/%.o: runtime/%.c $(wildcard runtime/*.h) linux/compat.h
-	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) -c $< -o $@
-$(OUT)/%.o: linux/%.c $(wildcard runtime/*.h) linux/compat.h linux/include/AudioToolbox/AudioToolbox.h
-	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) -c $< -o $@
-$(OUT)/d3d9_bridge.o: runtime/d3d9_bridge.cpp linux/d3d9_linux.h $(wildcard runtime/*.h)
-	@mkdir -p $(@D)
-	$(CC)++ -std=c++17 $(CFLAGS) -Wno-missing-field-initializers -isystem $(DXVK)/include/dxvk -c $< -o $@
-$(OUT)/run.o: linux/tests/run.c $(wildcard runtime/*.h) linux/compat.h
-	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) -c $< -o $@
-# -rdynamic: the translated program finds the runtime's functions in this one
-$(OUT)/run: $(OBJ) $(OUT)/run.o
-	$(CC)++ -rdynamic -fuse-ld=lld $^ $(LIBS) -o $@
-	cp -L $(DXVK)/lib/libdxvk_d3d9.so.0 $(@D)/
-$(OUT)/provided.txt: $(OUT)/run
-	nm -g --defined-only $< | awk '$$3 ~ /^I_/ { print $$3 }' | sort > $@
-
-# the translator
+PKGCONFIG = PKG_CONFIG_PATH=$(DEPS)/lib/pkgconfig pkg-config
+PKGS    = sdl3 libavformat libavcodec libswscale libswresample libavutil
 CAPSTONE_SRC = ../third_party/capstone-5.0.7
-CAPSTONE_C = cs.c Mapping.c MCInst.c MCInstrDesc.c MCRegisterInfo.c SStream.c utils.c $(addprefix arch/X86/X86,Disassembler.c \
-             DisassemblerDecoder.c IntelInstPrinter.c InstPrinterCommon.c Mapping.c Module.c)
-$(OUT)/translate32: convert/translate32.c convert/translate32_main.c convert/translate32.h
+CAPSTONE_FLAGS = -DCAPSTONE_HAS_X86 -DCAPSTONE_USE_SYS_DYN_MEM -DCAPSTONE_X86_ATT_DISABLE -I$(CAPSTONE_SRC)/include -I$(CAPSTONE_SRC)
+CFLAGS  = -O1 -g -fPIC -Wall -Wextra -Wno-unused-parameter -DRT_GAME_LIBRARY -include linux/compat.h -Ilinux/include -Iruntime \
+          $(shell $(PKGCONFIG) --cflags $(PKGS))
+LIBS    = $(shell $(PKGCONFIG) --libs $(PKGS)) -lm -ldl -lpthread
+# -rdynamic: the game code finds the runtime's functions in the program. The libraries are in ../lib, also for each other
+LINK    = $(CC)++ -rdynamic -fuse-ld=lld -Wl,--disable-new-dtags,-rpath,'$$ORIGIN/../lib'
+
+RUNTIME = rt32 convert32 imports kernel32 crt user32 misc registry com32 dinput8 steam32 wmvcore xaudio2_9 fmodex dshow d3dx9
+HOST    = host_sdl audio_sdl paths
+CAPSTONE = cs Mapping MCInst MCInstrDesc MCRegisterInfo SStream utils $(addprefix arch/X86/X86,Disassembler DisassemblerDecoder \
+          IntelInstPrinter InstPrinterCommon Mapping Module)
+OBJ     = $(RUNTIME:%=$(OUT)/%.o) $(HOST:%=$(OUT)/%.o) $(OUT)/d3d9_bridge.o $(OUT)/translate32.o $(CAPSTONE:%=$(OUT)/capstone/%.o)
+GAME_OBJ = $(patsubst $(GAME)/%.c,$(OUT)/game/%.o,$(wildcard $(GAME)/*.c))
+HEADERS = $(wildcard runtime/*.h linux/*.h convert/*.h $(GAME)/*.h) $(shell find linux/include -name '*.h')
+
+all: $(OUT)/run $(OUT)/DCoTERecomp
+
+$(OUT)/%.o: runtime/%.c $(HEADERS)
 	@mkdir -p $(@D)
-	$(CC) -O2 -w -include linux/compat.h -DCAPSTONE_HAS_X86 -DCAPSTONE_USE_SYS_DYN_MEM -DCAPSTONE_X86_ATT_DISABLE -I$(CAPSTONE_SRC)/include -I$(CAPSTONE_SRC) \
-	    convert/translate32.c convert/translate32_main.c $(CAPSTONE_C:%=$(CAPSTONE_SRC)/%) -lm -lpthread -o $@
+	$(CC) $(CFLAGS) -c $< -o $@
+$(OUT)/%.o: linux/%.c $(HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(OUT)/run.o: linux/tests/run.c $(HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(OUT)/game/%.o: $(GAME)/%.c $(HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(OUT)/d3d9_bridge.o: runtime/d3d9_bridge.cpp $(HEADERS)
+	@mkdir -p $(@D)
+	$(CC)++ -std=c++17 $(CFLAGS) -Wno-missing-field-initializers -isystem $(DEPS)/dxvk/usr/include/dxvk -c $< -o $@
+$(OUT)/translate32.o: convert/translate32.c $(HEADERS)
+	@mkdir -p $(@D)
+	$(CC) -O2 $(CFLAGS) $(CAPSTONE_FLAGS) -c $< -o $@
+$(OUT)/capstone/%.o: $(CAPSTONE_SRC)/%.c
+	@mkdir -p $(@D)
+	$(CC) -O2 -fPIC -w $(CAPSTONE_FLAGS) -c $< -o $@
+
+$(OUT)/run: $(OBJ) $(OUT)/run.o
+	$(LINK) -Wl,-rpath,$(abspath $(DEPS))/lib $^ $(LIBS) -o $@
+	cp -L $(DEPS)/dxvk/usr/lib/libdxvk_d3d9.so.0 $(@D)/
+$(OUT)/DCoTERecomp: $(OBJ) $(GAME_OBJ)
+	$(LINK) $^ $(LIBS) -o $@
+
+# the app: bin, lib, the compiler in Helpers, and the conversion and the licenses in Resources (game.c, app_paths)
+app: $(OUT)/DCoTERecomp
+	rm -rf $(APP) && mkdir -p $(APP)/bin $(APP)/lib $(APP)/Helpers $(APP)/Resources/licenses
+	strip -g $< -o $(APP)/bin/DCoTERecomp
+	for l in SDL3 avformat avcodec swscale swresample avutil; do \
+	    n=$$(objdump -p $(DEPS)/lib/lib$$l.so | awk '$$1 == "SONAME" { print $$2 }') && cp -L $(DEPS)/lib/$$n $(APP)/lib/ || exit 1; done
+	cp -L $(DEPS)/dxvk/usr/lib/libdxvk_d3d9.so.0 $(APP)/lib/
+	cp $(LLVM)/bin/clang $(LLVM)/bin/ld.lld $(APP)/Helpers/
+	sh linux/conversion.sh $(OUT)/DCoTERecomp $(APP)/Resources/conversion $(LLVM_RESOURCE) $(GAME)/patches.txt
+	cd $(APP)/Resources/licenses && cp $(abspath ../LICENSE) Recomp-Framework-MIT.txt && cp $(abspath $(GAME)/CoCFix-MIT.txt) . && \
+	    cp $(abspath $(DEPS)/SDL3-license.txt) SDL3-zlib.txt && cp $(abspath $(DEPS)/FFmpeg-license.txt) FFmpeg-LGPL-2.1.txt && \
+	    cp $(abspath $(DEPS)/dxvk/LICENSE) DXVK-zlib.txt && cp $(abspath $(LLVM)/LICENSE.TXT) LLVM-Apache-2.0-with-LLVM-exception.txt && \
+	    cp $(abspath $(CAPSTONE_SRC)/LICENSE.TXT) Capstone-BSD.txt && cp $(abspath $(CAPSTONE_SRC)/LICENSE_LLVM.TXT) Capstone-LLVM-parts.txt
 
 # the test
 $(OUT)/test/guest.exe: linux/tests/guest.c
 	@mkdir -p $(@D)/Data && printf 'hello' > $(@D)/Data/Hello.txt
 	$(MINGW) -O1 -msse2 -fno-builtin -fno-asynchronous-unwind-tables -fno-stack-protector -falign-functions=16 -nostdlib -s \
 	    -Wl,-e,_start,--disable-dynamicbase,--disable-reloc-section,--image-base,0x400000 $< -lkernel32 -luser32 -ld3d9 -o $@
-$(OUT)/test/game.so: $(OUT)/test/guest.exe $(OUT)/translate32 $(OUT)/provided.txt $(wildcard runtime/*.h)
-	rm -rf $(OUT)/test/gen && $(OUT)/translate32 $< $(OUT)/test/gen --provided $(OUT)/provided.txt
-	$(CC) $(GEN_CFLAGS) -shared -fuse-ld=lld $(OUT)/test/gen/*.c -o $@
-test: $(OUT)/run $(OUT)/test/game.so
+test: $(OUT)/run $(OUT)/test/guest.exe
 	rm -f $(OUT)/test/results.txt
-	RT_HEADLESS=1 RT_MUTE=1 RT_VERBOSE=1 RT_INPUT=1:W timeout 60 $(OUT)/run $(OUT)/test/game.so $(OUT)/test/guest.exe; echo "exit status $$?"; cat $(OUT)/test/results.txt
+	sh linux/conversion.sh $(OUT)/run $(OUT)/test/conversion $(LLVM_RESOURCE)
+	RT_HEADLESS=1 RT_MUTE=1 RT_VERBOSE=1 RT_INPUT=1:W timeout 90 $(OUT)/run $(OUT)/test/conversion $(LLVM)/bin $(OUT)/test/guest.exe; \
+	    echo "exit status $$?"; cat $(OUT)/test/results.txt
 	grep -q passed $(OUT)/test/results.txt
 
-.PHONY: all test
+.PHONY: all app test
