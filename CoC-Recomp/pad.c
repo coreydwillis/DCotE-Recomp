@@ -122,7 +122,7 @@ static void hold(int text) {
     if (text <= 0 || text >= MAX_TEXT || !binds[text].set) return;
     uint32_t code = binds[text].code;
     if (binds[text].dev == 1) keys[code] = 1;
-    else if (code >= 6 && code <= 8) buttons |= 1 << (code - 6);
+    else if (code >= 6 && code <= 9) buttons |= 1 << (code - 6);
 }
 // the wheel has single steps: only on the press
 static void press(int text) {
