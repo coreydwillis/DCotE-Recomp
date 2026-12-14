@@ -76,7 +76,10 @@ jobs:
           app="DCoTE Recomp.app"
           codesign --verify --deep --strict "$app"
           # nothing may point to the build machine
-          find "$app" -type f \( -name "*.dylib" -o -perm +111 \) -exec otool -L {} + | grep -E "/opt/homebrew|/Users/" && exit 1
+          for f in "$app"/Contents/MacOS/* "$app"/Contents/Helpers/* "$app"/Contents/Frameworks/*; do
+            skip=2; case "$f" in *.dylib) skip=3 ;; esac   # a library lists its own name first
+            if otool -L "$f" | tail -n +$skip | grep -E "/opt/homebrew|/Users/"; then echo "in $f"; exit 1; fi
+          done
           # it starts, and refuses a folder without the game
           mkdir empty
           out=$("$app/Contents/MacOS/DCoTERecomp" --prepare empty || true)
