@@ -12,6 +12,9 @@ void rt_dinput_foreground(int on);
 uint8_t rt_keys[256];                 // VK -> down
 int rt_mouse_x, rt_mouse_y;
 int rt_mouse_dx, rt_mouse_dy, rt_mouse_dz;
+// the settings of the game project (rt_enh.h)
+RtEnh *rt_enh;
+RtOptions rt_options = {.vsync = 1};
 
 // SDL scancode -> DirectInput scan code (DIK_*) and Windows virtual key
 typedef struct { uint8_t dik, vk; } Key;
