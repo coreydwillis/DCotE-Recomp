@@ -1,5 +1,5 @@
 // The settings file of the enhancements (enhance.c): Enhancements.cfg in the data folder (rt_data_dir), one line
-// "<key>=<value>" for each setting. The game (enhance.c) and the launcher window (launcher.m) read and write it.
+// "<key>=<value>" for each setting. The game (enhance.c) and the Dark Corners of the Earth Launcher read and write it.
 #pragma once
 #include "rt_enh.h"
 #include <stddef.h>

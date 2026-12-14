@@ -1,0 +1,118 @@
+# Builds DCoTE Recomp.app. It needs no game files: the player's Mac makes the game code from the player's own copy.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", ".github/workflows/upstream-watch.yml"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LLVM_VERSION: 23.1.6
+  LLVM_SHA256: d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da
+  CAPSTONE_SHA256: 6427a724726d161d1e05fb49fff8cd0064f67836c04ffca3c11d6d859e719caa
+  FFMPEG_COMMIT: 3a0867c2bfda4a4d4309ca1a8cbdc6175e67f587
+  NRD_COMMIT: fca9486957dececb7a7d5b5646d0829c667a01cf
+  SLANG_VERSION: 2026.18.3
+  SLANG_SHA256: 6c8bf066a4254e8d053f864a52ea18388702d409ed9f20b3d6da66e8d772c906
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          brew install --quiet ninja sdl3 spirv-cross
+          curl -fsSL -o "$RUNNER_TEMP/slang.tar.gz" "https://github.com/shader-slang/slang/releases/download/v$SLANG_VERSION/slang-$SLANG_VERSION-macos-aarch64.tar.gz"
+          echo "$SLANG_SHA256  $RUNNER_TEMP/slang.tar.gz" | shasum -a 256 -c
+          mkdir "$RUNNER_TEMP/slang"
+          tar -xf "$RUNNER_TEMP/slang.tar.gz" -C "$RUNNER_TEMP/slang"
+          dirname "$(find "$RUNNER_TEMP/slang" -name slangc -type f | head -1)" >> "$GITHUB_PATH"
+          xcrun metal-nm --version || xcodebuild -downloadComponent MetalToolchain
+
+      # clang and lld take most of the build time and change only with this file or llvm.mk
+      - name: Restore the compiler
+        id: llvm
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            CoC-Recomp/build/llvm
+            Recomp-Framework/third_party/llvm-project-${{ env.LLVM_VERSION }}.src/llvm/LICENSE.TXT
+          key: llvm-${{ env.LLVM_VERSION }}-${{ hashFiles('Recomp-Framework/win32/llvm.mk') }}
+
+      - name: Build the compiler
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: |
+          file="llvm-project-$LLVM_VERSION.src.tar.xz"
+          curl -fsSL -o "$RUNNER_TEMP/$file" "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$file"
+          echo "$LLVM_SHA256  $RUNNER_TEMP/$file" | shasum -a 256 -c
+          d="llvm-project-$LLVM_VERSION.src"
+          tar -xf "$RUNNER_TEMP/$file" -C Recomp-Framework/third_party \
+              "$d/llvm" "$d/clang" "$d/lld" "$d/cmake" "$d/third-party" "$d/libunwind/include"
+          rm "$RUNNER_TEMP/$file"
+          make -C CoC-Recomp llvm
+
+      - name: Save the compiler
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            CoC-Recomp/build/llvm
+            Recomp-Framework/third_party/llvm-project-${{ env.LLVM_VERSION }}.src/llvm/LICENSE.TXT
+          key: ${{ steps.llvm.outputs.cache-primary-key }}
+
+      - name: Other sources
+        run: |
+          cd Recomp-Framework/third_party
+          curl -fsSL -o capstone.tar.gz https://github.com/capstone-engine/capstone/archive/refs/tags/5.0.7.tar.gz
+          echo "$CAPSTONE_SHA256  capstone.tar.gz" | shasum -a 256 -c
+          tar -xf capstone.tar.gz && rm capstone.tar.gz
+          get() {   # <folder> <repository> <commit>
+            git init -q "$1" && git -C "$1" fetch -q --depth 1 "$2" "$3" && git -C "$1" checkout -q FETCH_HEAD
+          }
+          get ffmpeg https://github.com/FFmpeg/FFmpeg "$FFMPEG_COMMIT"
+          get nrd https://github.com/NVIDIA-RTX/NRD "$NRD_COMMIT"
+
+      - name: Build the app
+        working-directory: CoC-Recomp
+        run: |
+          # the compiler is done: make must not configure it again because of file times
+          mkdir -p build/llvm-build-driver && touch build/llvm-build-driver/build.ninja && sleep 1 && touch build/llvm/bin/llvm
+          make -j"$(sysctl -n hw.ncpu)" app
+
+      - name: Check the app
+        working-directory: CoC-Recomp/build
+        run: |
+          app="DCoTE Recomp.app"
+          codesign --verify --deep --strict "$app"
+          # nothing may point to the build machine
+          find "$app" -type f \( -name "*.dylib" -o -perm +111 \) -exec otool -L {} + | grep -E "/opt/homebrew|/Users/" && exit 1
+          # it starts, and refuses a folder without the game
+          mkdir empty
+          out=$("$app/Contents/MacOS/DCoTERecomp" --prepare empty || true)
+          echo "$out"
+          case "$out" in "error This folder has no Engine/CoCMainWin32.exe."*) ;; *) exit 1 ;; esac
+          du -sh "$app"
+
+      - name: Package
+        working-directory: CoC-Recomp/build
+        run: |
+          version=$(cat ../../VERSION)
+          zip="DCoTE_Recomp_${version}_macOS.zip"
+          mkdir dist
+          ditto -c -k --keepParent "DCoTE Recomp.app" "dist/$zip"
+          printf '{\n  "version": "%s",\n  "commit": "%s",\n  "upstream": "%s",\n  "file": "%s",\n  "sha256": "%s"\n}\n' \
+              "$version" "$GITHUB_SHA" "v${version%-*}" "$zip" "$(shasum -a 256 "dist/$zip" | cut -d' ' -f1)" > dist/recomp.json
+          cat dist/recomp.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recomp
+          path: CoC-Recomp/build/dist

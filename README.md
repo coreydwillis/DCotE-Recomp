@@ -5,6 +5,7 @@
 DCoTE Recomp for macOS will be the Mac version of the game in the [Dark Corners of the Earth Launcher](https://github.com/coreydwillis/DCotE-Launcher). It is a fork of [Alyx-ML's native macOS version](https://github.com/Alyx-ML/Call-of-Cthulhu-Dark-Corners-of-the-Earth-MacOS-Metal), built on Recomp-Framework by NightSightProductions. They did the work that makes the game run on Apple silicon.
 
 - `main` has our changes. `upstream` is Alyx-ML's `main` with no changes.
+- It has no window of its own for settings. The launcher starts it and changes its settings.
 - A weekly check opens an issue when Alyx-ML's project has something new.
 - No license covers all of the original project yet, so nothing is released from this fork until Alyx-ML adds one.
 

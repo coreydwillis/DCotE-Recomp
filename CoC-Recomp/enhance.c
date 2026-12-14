@@ -13,8 +13,8 @@
 // camera projections (0x4347e9), and the intensity of the visual sanity effects (0x55d88e, 0x55e01d, 0x55f08d, 0x55f35d,
 // 0x55f58f).
 //
-// The settings are saved to Enhancements.cfg in the data folder (key=value lines) when a value changes. The launcher
-// window (launcher.m) reads and writes the same file before the game starts (coc_enh_read, coc_enh_write, enhance.h).
+// The settings are saved to Enhancements.cfg in the data folder (key=value lines) when a value changes. The Dark
+// Corners of the Earth Launcher reads and writes the same file before the game starts. It leaves lines it doesn't know.
 // Anisotropic filtering is always 16x and is not in the menu (the file can set another value).
 // Reduced banding and the gamepad are always on and are not in the menu or the file.
 // Defaults: headphone audio, anti-aliasing, global illumination, ambient occlusion, tone mapping, HDR, contact shadows, bloom, sharp character

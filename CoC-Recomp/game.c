@@ -3,13 +3,11 @@
 // The game runs from its Engine folder (GOG's play task: workingDir "Engine") and opens its data relative to it
 // (..\Development, ..\Pc Sound ...). Saves go to Documents\Bethesda\Call of Cthulhu, which maps to the data folder.
 //
-// The game folder (the one that contains Engine/CoCMainWin32.exe) comes from, in order: the second argument
-// (`app <exe> <game folder>`), COCDCOTE_GAME_DIR, or the launcher window (launcher.m), which shows first the folder of
-// the last Play. With RT_HEADLESS (no window), the launcher does not open: the folder must come from the argument or
-// COCDCOTE_GAME_DIR.
+// The game folder (the one that contains Engine/CoCMainWin32.exe) comes from the second argument
+// (`app <exe> <game folder>`) or COCDCOTE_GAME_DIR. The Dark Corners of the Earth Launcher starts the app this way.
+// `app --prepare <game folder>` checks the folder and makes the game code for this Mac, and starts nothing: see prepare().
 #include "rt32.h"
 #include "convert32.h"
-#include "launcher.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -17,6 +15,7 @@
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -35,27 +34,36 @@ static int is_game_dir(const char *dir) {
     return access(p, R_OK) == 0;
 }
 
-// SHA-256 of a file as lowercase hex; 0 on a read error
+// SHA-256 of an executable as lowercase hex; 0 on a read error. The Windows version of the launcher sets the Large
+// Address Aware bit in the header and changes nothing else, so the hash is that of the file without the bit.
 static int sha256_file(const char *path, char hex[65]) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return 0;
-    CC_SHA256_CTX ctx;
-    CC_SHA256_Init(&ctx);
-    uint8_t buf[1 << 16];
-    for (;;) {
-        ssize_t n = read(fd, buf, sizeof buf);
-        if (n < 0) { if (errno == EINTR) continue; close(fd); return 0; }
-        if (n == 0) break;
-        CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); return 0; }
+    if (st.st_size <= 0 || st.st_size > (64 << 20)) { close(fd); errno = EFBIG; return 0; }
+    size_t size = (size_t)st.st_size, got = 0;
+    uint8_t *b = malloc(size);
+    if (!b) { close(fd); return 0; }
+    while (got < size) {
+        ssize_t n = read(fd, b + got, size - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { if (n == 0) errno = EIO; close(fd); free(b); return 0; }
+        got += (size_t)n;
     }
     close(fd);
+    if (size >= 0x40) {
+        size_t pe = b[0x3c] | (size_t)b[0x3d] << 8 | (size_t)b[0x3e] << 16 | (size_t)b[0x3f] << 24;
+        if (pe + 0x18 <= size && memcmp(b + pe, "PE\0\0", 4) == 0) b[pe + 0x16] &= (uint8_t)~0x20;
+    }
     uint8_t md[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_Final(md, &ctx);
+    CC_SHA256(b, (CC_LONG)size, md);
+    free(b);
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", md[i]);
     return 1;
 }
 
-// The check of the launcher window: 1 when the game can start from dir (the game folder of the GOG release); else
+// The check of a game folder: 1 when the game can start from dir (the game folder of the GOG release); else
 // 0, and why tells the player the problem.
 static int game_problem(const char *dir, char *why, size_t n) {
     char p[2048], hex[65];
@@ -146,12 +154,23 @@ static int ensure_game_code(const char *exe, void (*progress)(void *ctx, double 
     return ok;
 }
 
-// the preparation of the launcher window (launcher.h): the game code for the executable of the chosen folder
-static int prepare_game(const char *dir, void (*progress)(void *ctx, double done), void *ctx, atomic_int *cancel, char *why, size_t n) {
-    char exe[2048];
+// `app --prepare <game folder>`, for the launcher: the game code for the executable of the folder. Standard output has
+// "progress <0 to 1>" lines, then "ready" (exit status 0) or "error <reason>" (exit status 1).
+static void prepare_progress(void *ctx, double done) {
+    (void)ctx;
+    printf("progress %.3f\n", done);   // one write for each line: the conversion calls this from other threads
+}
+static int prepare(const char *dir) {
+    char exe[2048], why[1400];
+    setvbuf(stdout, NULL, _IOLBF, 0);
     int r = snprintf(exe, sizeof exe, "%s/Engine/%s", dir, rt_game.exe);
-    if (r <= 0 || (size_t)r >= sizeof exe) { snprintf(why, n, "the game folder path is too long"); return 0; }
-    return ensure_game_code(exe, progress, ctx, cancel, why, n);
+    if (r <= 0 || (size_t)r >= sizeof exe) snprintf(why, sizeof why, "the game folder path is too long");
+    else if (game_problem(dir, why, sizeof why) && ensure_game_code(exe, prepare_progress, NULL, NULL, why, sizeof why)) {
+        puts("ready");
+        return 0;
+    }
+    printf("error %s\n", why);
+    return 1;
 }
 
 // An error that stops the start: the text goes to the error stream (the log file of rt_log_file when the player
@@ -183,32 +202,24 @@ int main(int argc, char **argv) {
     rt_game.docs_dir = "C:\\Users\\Player\\Documents";
     rt_game.steam_app_id = 0;
 
-    // saves, settings and the registry: ~/Library/Application Support/CoCDCoTE-recomp (the launcher window writes the
-    // settings file there)
+    // saves, settings and the registry: ~/Library/Application Support/DCoTE Recomp (the launcher writes the settings
+    // file there)
     const char *home = getenv("HOME");
     if (!home || !*home) return start_error("HOME is not set");
-    snprintf(rt_data_dir, sizeof rt_data_dir, "%s/Library/Application Support/CoCDCoTE-recomp", home);
+    snprintf(rt_data_dir, sizeof rt_data_dir, "%s/Library/Application Support/DCoTE Recomp", home);
     if (mkdir(rt_data_dir, 0755) != 0 && errno != EEXIST) return start_error("can't create %s: %s", rt_data_dir, strerror(errno));
+    if (argc == 3 && !strcmp(argv[1], "--prepare")) return prepare(argv[2]);
     rt_log_file("game.log");
 
     // the game folder
     const char *game = NULL;
-    static char chosen[1024];
     if (argc >= 3 && is_game_dir(argv[2])) game = argv[2];
     else if (argc >= 3) return start_error("%s is not the game folder: it has no Engine/CoCMainWin32.exe", argv[2]);
     else if (getenv("COCDCOTE_GAME_DIR")) {
         game = getenv("COCDCOTE_GAME_DIR");
         if (!is_game_dir(game)) return start_error("COCDCOTE_GAME_DIR=%s has no Engine/CoCMainWin32.exe", game);
     }
-    else if (!rt_headless) {
-        if (!coc_launcher_run(NULL, game_problem, prepare_game, chosen, sizeof chosen)) return 0;   // the window was closed
-        game = chosen;
-    }
-    if (!game) {
-        return start_error("The game folder was not found. Start the app with the folder that contains Engine/CoCMainWin32.exe:\n"
-                           "  \"Call of Cthulhu DCoTE.app/Contents/MacOS/CoCDCoTE\" CoCMainWin32.exe <game folder>\n"
-                           "or set COCDCOTE_GAME_DIR to that folder.");
-    }
+    if (!game) return start_error("Open the Dark Corners of the Earth Launcher and click Play.");
     char root[1024];
     if (!realpath(game, root)) return start_error("%s: %s", game, strerror(errno));
     snprintf(rt_game_dir, sizeof rt_game_dir, "%s/Engine", root);
@@ -224,7 +235,7 @@ int main(int argc, char **argv) {
                            "(SHA-256 " EXE_SHA256 ").", hex);
     }
 
-    // the converted game code (the launcher window made it after Play; else it is made here)
+    // the converted game code (the launcher made it with --prepare; else it is made here)
     char id[17], bundle[2048], why[1400];
     int last = -10;
     if (!ensure_game_code(image, print_progress, &last, NULL, why, sizeof why)) {
