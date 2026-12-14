@@ -8,6 +8,7 @@
 // `app --prepare <game folder>` checks the folder and makes the game code for this Mac, and starts nothing: see prepare().
 #include "rt32.h"
 #include "convert32.h"
+#include "fixes.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -24,6 +25,7 @@
 extern char rt_cmdline[1024];
 void rt_init(const char *image_path);
 void rt_run(void);
+void rt_registry_set(const char *key, const char *name, uint32_t type, const void *data, uint32_t size);   // registry.c
 void rt_registry_default(const char *key, const char *name, uint32_t type, const void *data, uint32_t size);
 void rt_cocoa_screen_size(int *w, int *h);   // cocoa32.m: the main screen in points
 void coc_enh_init(void);                     // enhance.c: the enhancement settings (rt_enh.h)
@@ -256,12 +258,19 @@ int main(int argc, char **argv) {
     // The video settings CoCDCoTELauncher.exe writes. The game exits ("Please start the launcher app manually")
     // until VideoModeSet is nonzero, and creates its device from ScreenWidth/ScreenHeight/RefreshRate. The mode is
     // the main display's: the Metal Direct3D 9 adapter lists that size (in points, from the same function) at 60 Hz.
-    // Values already in the registry are kept. AdapterName and Language stay unset: the game reads "" and "English".
+    // The size and the language come from the settings file at each start; other values in the registry are kept.
     int sw = 0, sh = 0;
     rt_cocoa_screen_size(&sw, &sh);
     if (sw <= 0 || sh <= 0) return start_error("can't read the main display's size");
+    if (coc_cfg.width >= 640 && coc_cfg.height >= 480) { sw = coc_cfg.width; sh = coc_cfg.height; }
+    const uint32_t size[2] = {(uint32_t)sw, (uint32_t)sh};
+    rt_registry_set(key, "ScreenWidth", 4 /* REG_DWORD */, &size[0], 4);
+    rt_registry_set(key, "ScreenHeight", 4, &size[1], 4);
+    static const char *const languages[] = {"English", "Deutsch", "Francais"};
+    const char *language = languages[coc_cfg.language];
+    rt_registry_set(key, "Language", 1, language, (uint32_t)strlen(language) + 1);
     const struct { const char *name; uint32_t v; } dw[] = {
-        {"VideoModeSet", 1}, {"ScreenWidth", (uint32_t)sw}, {"ScreenHeight", (uint32_t)sh}, {"RefreshRate", 60},
+        {"VideoModeSet", 1}, {"RefreshRate", 60},
         {"Adapter", 0}, {"MultisampleMode", 0 /* D3DMULTISAMPLE_NONE */}, {"ActivateSubtitles", 1},
     };
     for (size_t i = 0; i < sizeof dw / sizeof dw[0]; i++)

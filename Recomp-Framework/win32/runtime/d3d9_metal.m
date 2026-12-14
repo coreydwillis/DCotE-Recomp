@@ -82,6 +82,10 @@ static void g_init(void) {
     pthread_mutex_init(&g_mu, &a);
     pthread_mutexattr_destroy(&a);
 }
+// for the game project: the frames so far, and 1 while its own pretransformed draws belong to the scene, not to the interface
+static uint32_t g_frame;
+uint32_t d3d9_frame(void) { return g_frame; }
+int rt_draw_world;
 // a COM method body that runs under the device mutex and an autorelease pool
 #define METHOD(name) static uint32_t name##_(CPU *c, ComObj *self, const ComMethod *m); \
     static uint32_t name(CPU *c, ComObj *self, const ComMethod *m) { \
@@ -504,6 +508,9 @@ struct Device {
     // the interface in 4:3 (d3d9_enh_ui_vs): the horizontal scale of this draw and of the uploaded vertex constants
     // (pos_fixup), 1 = the full width
     float ui_k, ui_k_up;
+    // this draw in pixels of the back buffer: x * ui_k + ui_bx, y * ui_ky + ui_by (ui_draw_scale)
+    float ui_ky, ui_bx, ui_by;
+    int ui_video;                  // this draw is a video in 4:3: the sides are black
     int ui_logged;                 // the first draw in 4:3 is in the log
     uint32_t taa_frame;            // the last frame with anti-aliasing
     float taa_vp[16];              // the view-projection of the camera of the last anti-aliasing frame
@@ -2235,7 +2242,7 @@ static void pos_fixup(Device *d, float *f) {
     State *S = &d->st;
     // the half-pixel offset is that of the viewport of the draw (in 4:3 for the interface: d3d9_enh_ui_vs)
     // (and, for a draw into the scene copies of upscaling, scaled to their size: up_kx, up_ky)
-    float w = (float)S->vp[2] * d->ui_k * d->up_kx, h = (float)S->vp[3] * d->up_ky, zr = fbits(S->vp[5]) - fbits(S->vp[4]);
+    float w = (float)S->vp[2] * d->ui_k * d->up_kx, h = (float)S->vp[3] * d->ui_ky * d->up_ky, zr = fbits(S->vp[5]) - fbits(S->vp[4]);
     // with the sub-pixel offset of temporal anti-aliasing (taa_jit, in pixels with y down)
     f[0] = w > 0 ? ((63.0f / 64.0f) + 2.0f * d->taa_jit[0]) / w : 0.0f;
     f[1] = h > 0 ? -((63.0f / 64.0f) + 2.0f * d->taa_jit[1]) / h : 0.0f;
@@ -2570,15 +2577,20 @@ static int prepare(Device *d, int points, const UpStream *up, uint32_t *instance
     if (d->pass_up) { sc = d->up_sx; scy = d->up_sy; }
     // an interface draw in 4:3 (d3d9_enh_ui_vs): the viewport and the scissor rectangle are scaled horizontally by
     // ui_k about the center of the target
-    double uk = d->ui_k, ucx = (double)d->pass_w * 0.5;
+    double uk = d->ui_k, uky2 = d->ui_ky, ubx = (double)d->ui_bx * sc, uby = (double)d->ui_by * scy;
+    int umap = uk != 1.0 || uky2 != 1.0 || ubx != 0.0 || uby != 0.0;
+    double vy = (double)S->vp[1] * scy, vh = (double)S->vp[3] * scy;
     double vx = (double)S->vp[0] * sc, vw = (double)S->vp[2] * sc;
-    if (uk != 1.0) { vx = ucx + (vx - ucx) * uk; vw *= uk; }
-    [e setViewport:(MTLViewport){vx, (double)S->vp[1] * scy, vw, (double)S->vp[3] * scy, fbits(S->vp[4]), fbits(S->vp[5])}];
+    if (umap) { vx = vx * uk + ubx; vw *= uk; vy = vy * uky2 + uby; vh *= uky2; }
+    [e setViewport:(MTLViewport){vx, vy, vw, vh, fbits(S->vp[4]), fbits(S->vp[5])}];
     int64_t x0 = 0, y0 = 0, x1 = d->pass_w, y1 = d->pass_h;
     if (S->rs[RS_SCISSORTESTENABLE]) {
         double sx0 = floor((double)S->scissor[0] * sc), sx1 = ceil((double)S->scissor[2] * sc);
         int64_t sy0 = (int64_t)floor((double)S->scissor[1] * scy), sy1 = (int64_t)ceil((double)S->scissor[3] * scy);
-        if (uk != 1.0) { sx0 = floor(ucx + (sx0 - ucx) * uk); sx1 = ceil(ucx + (sx1 - ucx) * uk); }
+        if (umap) {
+            sx0 = floor(sx0 * uk + ubx); sx1 = ceil(sx1 * uk + ubx);
+            sy0 = (int64_t)floor((double)sy0 * uky2 + uby); sy1 = (int64_t)ceil((double)sy1 * uky2 + uby);
+        }
         if ((int64_t)sx0 > x0) x0 = (int64_t)sx0;
         if (sy0 > y0) y0 = sy0;
         if ((int64_t)sx1 < x1) x1 = (int64_t)sx1;
@@ -2670,6 +2682,7 @@ static int prim_count(uint32_t pt, uint32_t prims, MTLPrimitiveType *mt, uint32_
 }
 // ---------------- scene enhancements (rt_enh.h) ----------------
 RtEnh *rt_enh;
+RtOptions rt_options = {.vsync = 1};
 static struct { uint32_t w, h, fmt, creg; } enh_lp;
 void d3d9_enh_light_pass(uint32_t w, uint32_t h, uint32_t fmt, uint32_t creg) {
     if (!w || !h || creg > 256 - 4) rt_fatal("[d3d9] d3d9_enh_light_pass: bad light pass %ux%u, constants c%u", w, h, creg);
@@ -3042,8 +3055,8 @@ static float ui_draw_scale(Device *d, uint32_t n, int indexed, uint32_t first, i
     Surf *r0 = d->rt[0];
     if (!enh_ui.on || !r0 || !r0->swap || r0->swap != d->swap || !r0->w || !r0->h) return 1.0f;
     double aspect = (double)r0->w / (double)r0->h;
-    if (aspect <= UI_ASPECT + 1e-6) return 1.0f;
     Shader *vs = S->vs;
+    if (vs && aspect <= UI_ASPECT + 1e-6) return 1.0f;
     if (vs && !vs->ui) return 1.0f;
     Decl *dc = S->decl;
     if (!dc) return 1.0f;
@@ -3063,7 +3076,7 @@ static float ui_draw_scale(Device *d, uint32_t n, int indexed, uint32_t first, i
     }
     if (!stride) return 1.0f;
     double sx = vs ? S->vsf[vs->ui_creg][0] : 1.0 / (double)r0->w, ox = vs ? S->vsf[vs->ui_creg][2] : 0.0;
-    double x0 = INFINITY, x1 = -INFINITY;
+    double x0 = INFINITY, x1 = -INFINITY, y0 = INFINITY;
     for (uint32_t i = 0; i < n; i++) {
         int64_t v;
         if (indexed) v = (int64_t)base + (i32 ? ((const uint32_t *)icpu)[first + i] : ((const uint16_t *)icpu)[first + i]);
@@ -3075,9 +3088,30 @@ static float ui_draw_scale(Device *d, uint32_t n, int indexed, uint32_t first, i
         x = x * sx + ox;
         if (x < x0) x0 = x;
         if (x > x1) x1 = x;
+        if (!vs && type == DT_FLOAT4) { float t; memcpy(&t, q + 4, 4); if (t < y0) y0 = t; }
     }
-    if (!(x0 <= x1) || (x0 <= 0.001 && x1 >= 0.999)) return 1.0f;   // no vertices, or the full width
-    float k = (float)(UI_ASPECT / aspect);
+    if (!(x0 <= x1)) return 1.0f;   // no vertices
+    float k = aspect > UI_ASPECT + 1e-6 ? (float)(UI_ASPECT / aspect) : 1.0f, side = (float)r0->w * 0.5f * (1.0f - k);
+    if (!vs && n <= 8 && x1 - x0 > 0.5) {
+        // a video: a pretransformed draw of a dynamic texture or a 4:3 one that is not a render target
+        Tex *t = rt_options.pillarbox && k < 1.0f ? bound_tex(d, 0) : NULL;
+        if (!t || (t->usage & USAGE_RENDERTARGET) || (!(t->usage & USAGE_DYNAMIC) && t->w * 3 != t->h * 4)) return 1.0f;
+        d->ui_bx = side;
+        d->ui_video = 1;
+        return k;
+    }
+    if (!vs && n <= 8 && y0 < INFINITY) {
+        // the pointer: its size stays that of the texture times the option, and its top left corner is the place it shows
+        float cs = rt_options.cursor > 0 ? (float)rt_options.cursor / 100.0f : r0->h > 720 ? (float)r0->h / 720.0f : 1.0f;
+        if (cs > 8.0f) cs = 8.0f;
+        float left = (float)(x0 * (double)r0->w), top = (float)y0;
+        d->ui_bx = left * k + side - left * cs;
+        d->ui_ky = cs;
+        d->ui_by = top * (1.0f - cs);
+        return cs;
+    }
+    if (k >= 1.0f || (x0 <= 0.001 && x1 >= 0.999)) return 1.0f;   // the full width
+    d->ui_bx = side;
     if (!d->ui_logged) {
         rt_log("[d3d9] interface in 4:3: frame %u, the interface draws use %.4f of the width of the %ux%u back buffer, centered",
                d->frame + 1, k, r0->w, r0->h);
@@ -3095,7 +3129,17 @@ static uint32_t draw(Device *d, uint32_t pt, uint32_t prims, int indexed, uint32
     if (prims > 0x555555u) return D3DERR_INVALIDCALL;
     uint32_t inst = 1;
     tm_note(d);
-    d->ui_k = ui_draw_scale(d, n, indexed, first, base, i32, icpu, up);
+    float ky = d->ui_ky;
+    d->ui_ky = 1.0f; d->ui_bx = d->ui_by = 0.0f; d->ui_video = 0;
+    d->ui_k = rt_draw_world ? 1.0f : ui_draw_scale(d, n, indexed, first, base, i32, icpu, up);
+    if (ky != d->ui_ky) d->vsc_dirty = d->ffc_dirty = 1;
+    if (d->ui_video) {             // the video covers the picture: all of it is black first
+        end_pass(d);
+        if (!d->pend.active) d->pend.flags = 0;
+        d->pend.active = 1;
+        d->pend.flags |= 1;
+        d->pend.color[0] = d->pend.color[1] = d->pend.color[2] = 0.0f; d->pend.color[3] = 1.0f;
+    }
     if (!prepare(d, pt == 1, up, &inst, indexed)) { d->stat_skipped++; return D3D_OK; }
     d->stat_draws++;
     enh_note_draw(d);
@@ -3314,8 +3358,9 @@ static uint32_t get_rt_data(Device *d, Surf *s, Surf *t) {
 static uint64_t pace_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static void pace_setup(Swap *sw) {
     uint32_t rate = sw->pp[8] == 0 && sw->pp[13] != 0x80000000u ? sw->pp[12] : 0;
+    if (sw->pp[8] == 0 && rt_options.fps > 0) rate = (uint32_t)rt_options.fps;
     if (rate != sw->pace_rate) {
-        if (rate) rt_log("[d3d9] frame pacing: %u frames per second (the refresh rate of the presentation parameters)", rate);
+        if (rate) rt_log("[d3d9] frame pacing: %u frames per second", rate);
         else if (sw->pace_rate) rt_log("[d3d9] frame pacing: off");
     }
     sw->pace_rate = rate;
@@ -3543,7 +3588,7 @@ static uint32_t swap_present(Device *d, Swap *sw, uint32_t srp, uint32_t drp, ui
         util_quad(d, e, 'K', 1, dt.pixelFormat, d->cursor, d->samp_pt, cs, (uint32_t)d->cur_w, (uint32_t)d->cur_h, cd, DW, DH, nil, 0, NULL);
     }
     [e endEncoding];
-    if (!override && sw->pace_rate) [d->cmd presentDrawable:dr afterMinimumDuration:1.0 / (double)sw->pace_rate];
+    if (!override && sw->pace_rate && rt_options.vsync) [d->cmd presentDrawable:dr afterMinimumDuration:1.0 / (double)sw->pace_rate];
     else [d->cmd presentDrawable:dr];
     if (!override) {
         int want = rt_enh && rt_enh->hdr == 1;
@@ -3564,6 +3609,7 @@ static uint32_t swap_present(Device *d, Swap *sw, uint32_t srp, uint32_t drp, ui
     // at most three frames in flight
     d->frame_serial[d->frame % 3] = s;
     d->frame++;
+    g_frame = d->frame;
     if (rt_verbose && (d->frame == 1 || d->frame % 600 == 0)) {
         rt_log("[d3d9] frame %u presented: back buffer %ux%u -> drawable %ux%u, %llu draws, %llu not drawn since the last report",
                d->frame, bb->w, bb->h, DW, DH, (unsigned long long)d->stat_draws, (unsigned long long)d->stat_skipped);
@@ -3609,14 +3655,14 @@ static uint32_t pp_check(Device *d, uint32_t gpp, uint32_t focus, uint32_t *pp) 
 }
 static void layer_setup(Swap *sw) {
     CAMetalLayer *l = sw->layer;
-    BOOL sync = sw->pp[13] != 0x80000000u;
+    BOOL sync = sw->pp[13] != 0x80000000u && rt_options.vsync;
     uint32_t hwnd = sw->hwnd, w = sw->pp[0], h = sw->pp[1];
-    int windowed = sw->pp[8] != 0;
+    int windowed = sw->pp[8] != 0 || rt_options.windowed;
     dispatch_async(dispatch_get_main_queue(), ^{ l.displaySyncEnabled = sync; });
     pace_setup(sw);
     // full screen: the client area becomes the display mode (the window is sized to the back buffer) and the window
     // goes to macOS full screen; windowed: the window leaves macOS full screen
-    if (!windowed) rt_cocoa_set_size(hwnd, (int)w, (int)h);
+    if (!sw->pp[8]) rt_cocoa_set_size(hwnd, (int)w, (int)h);
     rt_cocoa_full_screen(hwnd, !windowed);
 }
 static Swap *swap_new(Device *d, const uint32_t *pp, uint32_t focus, uint32_t *err) {
@@ -3660,6 +3706,11 @@ static uint32_t mode_list(uint32_t (*m)[2]) {
         m[n][0] = std[i][0]; m[n][1] = std[i][1]; n++;
     }
     if (!native && sw > 0 && sh > 0) { m[n][0] = (uint32_t)sw; m[n][1] = (uint32_t)sh; n++; }
+    if (rt_options.width > 0 && rt_options.height > 0 && n < MAX_MODES) {   // the resolution of the game project
+        uint32_t ow = (uint32_t)rt_options.width, oh = (uint32_t)rt_options.height;
+        for (uint32_t i = 0; i < n; i++) if (m[i][0] == ow && m[i][1] == oh) return n;
+        m[n][0] = ow; m[n][1] = oh; n++;
+    }
     return n;
 }
 static void fill_caps(uint32_t p, uint32_t type) {
@@ -3960,7 +4011,7 @@ METHOD(d3d_CreateDevice) {
     d->o.last_public = dev_last_public;
     d->d3d = (Obj *)self; priv_ref(d->d3d);
     d->adapter = a; d->devtype = type; d->focus = focus; d->behavior = beh;
-    d->ui_k = d->ui_k_up = 1.0f;
+    d->ui_k = d->ui_k_up = d->ui_ky = 1.0f;
     d->up_kx = d->up_ky = 1.0f;
     uint32_t pp[14], err = D3DERR_NOTAVAILABLE;
     if (!dev_init_metal(d) || (err = pp_check(d, gpp, focus, pp)) || (err = dev_reset(d, pp, focus))) {
@@ -4201,9 +4252,32 @@ static void raster_status(Swap *sw, uint32_t p) {
 }
 METHOD(dev_GetRasterStatus) { DEVICE; if (M(1) != 0 || !M(2)) return D3DERR_INVALIDCALL; raster_status(d->swap, M(2)); return D3D_OK; }
 METHOD(dev_SetDialogBoxMode) { return D3D_OK; }
+// The brightness curve of the Xbox version (as in CoCFix). Only the eleven ramps of the game's brightness slider change, so
+// flashes and colored effects keep their ramps.
+static void gamma_xbox(uint16_t *r) {
+    static uint8_t pc[11][256], xbox[11][256];
+    static int ready;
+    for (int s = 0; !ready && s <= 10; s++)
+        for (int i = 0; i < 256; i++) {
+            pc[s][i] = (uint8_t)(255.0 * pow(i / 255.0, 1.0 / (0.5 + s * 0.10)));
+            xbox[s][i] = (uint8_t)(255.0 * pow(i / 255.0, 1.0 / (0.5 + s * 0.07)));
+        }
+    ready = 1;
+    if (memcmp(r, r + 256, 512) || memcmp(r, r + 512, 512)) return;
+    int best = -1, best_error = 513;
+    for (int s = 0; s <= 10; s++) {
+        int error = 0, i = 0;
+        for (; i < 256; i++) { int e = abs((r[i] >> 8) - pc[s][i]); if (e > 2) break; error += e; }
+        if (i == 256 && error < best_error) { best = s; best_error = error; }
+    }
+    for (int i = 0; best >= 0 && i < 256; i++) r[i] = r[i + 256] = r[i + 512] = (uint16_t)(xbox[best][i] << 8);
+}
 METHOD(dev_SetGammaRamp) {
     DEVICE;
-    if (M(1) == 0 && M(3)) memcpy(d->swap->ramp, G2H(M(3)), sizeof d->swap->ramp);
+    if (M(1) == 0 && M(3)) {
+        memcpy(d->swap->ramp, G2H(M(3)), sizeof d->swap->ramp);
+        if (rt_options.xbox_brightness) gamma_xbox((uint16_t *)d->swap->ramp);
+    }
     return 0;
 }
 METHOD(dev_GetGammaRamp) {
@@ -4772,12 +4846,8 @@ METHOD(dev_SetFVF) {
     return D3D_OK;
 }
 METHOD(dev_GetFVF) { DEVICE; if (!M(1)) return D3DERR_INVALIDCALL; wr32(M(1), d->st.fvf); return D3D_OK; }
-static uint32_t create_shader(Device *d, uint32_t p, uint32_t out, int ps) {
-    if (!p || !out) return D3DERR_INVALIDCALL;
-    wr32(out, 0);
-    const uint32_t *tok = G2H(p);
-    size_t n = d3d9_shader_length(tok, 1u << 20);
-    if (!n) return D3DERR_INVALIDCALL;
+const uint32_t *(*rt_shader_replace)(int ps, const uint32_t *tok, size_t n, size_t *out_n);
+static uint32_t create_shader_from(Device *d, const uint32_t *tok, size_t n, uint32_t out, int ps) {
     uint32_t ver = tok[0];
     if ((ver >> 16) != (ps ? 0xFFFFu : 0xFFFEu)) return D3DERR_INVALIDCALL;
     Shader *s = calloc(1, sizeof *s);
@@ -4803,6 +4873,16 @@ static uint32_t create_shader(Device *d, uint32_t p, uint32_t out, int ps) {
     obj_wrap(&s->o, ps ? &c_ps : &c_vs, d, shader_destroy);
     wr32(out, s->o.com.guest);
     return D3D_OK;
+}
+static uint32_t create_shader(Device *d, uint32_t p, uint32_t out, int ps) {
+    if (!p || !out) return D3DERR_INVALIDCALL;
+    wr32(out, 0);
+    const uint32_t *tok = G2H(p);
+    size_t n = d3d9_shader_length(tok, 1u << 20), rn = 0;
+    if (!n) return D3DERR_INVALIDCALL;
+    const uint32_t *r = rt_shader_replace ? rt_shader_replace(ps, tok, n, &rn) : NULL;
+    if (r && create_shader_from(d, r, rn, out, ps) == D3D_OK) return D3D_OK;
+    return create_shader_from(d, tok, n, out, ps);
 }
 METHOD(dev_CreateVertexShader) { DEVICE; return create_shader(d, M(1), M(2), 0); }
 METHOD(dev_SetVertexShader) {

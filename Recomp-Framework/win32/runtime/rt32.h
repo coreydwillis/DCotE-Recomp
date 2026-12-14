@@ -104,6 +104,15 @@ int rt_load_game(const char *path, char *why, size_t n);
 
 // paths: Windows path in the game -> host path (backslashes, drive letters, the save folder)
 const char *rt_host_path(const char *win, char *out, size_t n);
+// the same for a file that is only read: a game project can give another file for a file of the game folder
+// (rt_file_overlay). rel is the path in the game folder, the parent of rt_game_dir. rt_file_overlay: 1 and out, or 0
+const char *rt_host_read_path(const char *win, char *out, size_t n);
+extern int (*rt_file_overlay)(const char *rel, char *out, size_t n);
+// game projects: a file that the game opened to read (redirected: it came from rt_file_overlay), its reads (bytes has
+// the n bytes at offset, and the project can change them), and its close. NULL: no call
+extern void (*rt_file_opened)(uint32_t handle, int fd, const char *path, int redirected);
+extern void (*rt_file_read)(uint32_t handle, uint64_t offset, uint8_t *bytes, uint32_t n);
+extern void (*rt_file_closed)(uint32_t handle);
 extern char rt_game_dir[1024], rt_data_dir[1024], rt_exe_dir[1024];
 
 // UTF-16 helpers

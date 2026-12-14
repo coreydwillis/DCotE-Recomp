@@ -333,7 +333,14 @@ void rt_cocoa_set_size(uint32_t hwnd, int w, int h) {
         NSWindow *win = windows[@(hwnd)];
         if (!win) return;
         // in macOS full screen the window keeps the screen's size; the image is scaled into it
-        if (!(win.styleMask & NSWindowStyleMaskFullScreen)) [win setContentSize:NSMakeSize(w, h)];
+        if (!(win.styleMask & NSWindowStyleMaskFullScreen)) {
+            // a back buffer larger than the screen: the window has its shape and fits the screen
+            NSSize vis = (win.screen ?: NSScreen.mainScreen).visibleFrame.size;
+            CGFloat bar = win.frame.size.height - win.contentView.frame.size.height;
+            CGFloat k = vis.width > 0 && vis.height > bar ? fmin(1.0, fmin(vis.width / w, (vis.height - bar) / h)) : 1.0;
+            [win setContentSize:NSMakeSize(floor(w * k), floor(h * k))];
+            [win center];
+        }
         ((CAMetalLayer *)win.contentView.layer).drawableSize = CGSizeMake(w, h);
     });
 }

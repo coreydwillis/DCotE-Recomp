@@ -61,6 +61,7 @@ void rt_dinput_pad_mouse(int dx, int dy, int buttons) {
     if (dy) __atomic_fetch_add(&rt_mouse_dy, dy, __ATOMIC_RELAXED);
     __atomic_store_n(&pad_mouse_buttons, buttons, __ATOMIC_RELAXED);
 }
+void rt_dinput_pad_wheel(int dz) { __atomic_fetch_add(&rt_mouse_dz, dz, __ATOMIC_RELAXED); }   // 120: one step up
 // Called on the game thread before each keyboard read (GetDeviceState, GetDeviceData), so that a game project's
 // input source can update its state for the read. NULL: no call.
 void (*rt_dinput_poll_hook)(void);

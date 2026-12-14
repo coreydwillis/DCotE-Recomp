@@ -83,3 +83,23 @@ const char *rt_host_path(const char *win, char *out, size_t n) {
     snprintf(out, n, "%s", tmp);
     return out;
 }
+int (*rt_file_overlay)(const char *rel, char *out, size_t n);
+const char *rt_host_read_path(const char *win, char *out, size_t n) {
+    char path[1024];
+    rt_host_path(win, out, n);
+    if (!rt_file_overlay || strchr(win, '*') || strchr(win, '?')) return out;
+    // the game runs in rt_game_dir: "../X" and "<rt_game_dir>/../X" are X in the game folder
+    const char *rel = out;
+    size_t gl = strlen(rt_game_dir);
+    if (!strncmp(rel, rt_game_dir, gl) && rel[gl] == '/') rel += gl + 1;
+    if (!strncmp(rel, "../", 3)) rel += 3;
+    else if (rel[0] == '/' || rel[0] == '.') return out;
+    snprintf(path, sizeof path, "%s", rel);
+    char found[1200];
+    if (rt_file_overlay(path, found, sizeof found)) {
+        static int logged;
+        if (logged < 200) { logged++; rt_log("[file] %s: from a mod", path); }
+        snprintf(out, n, "%s", found);
+    }
+    return out;
+}

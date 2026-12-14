@@ -235,6 +235,7 @@ The SHA-256 values of the archives are:
 ## Credits
 
 - Recomp-Framework: NightSightProductions (MIT license).
+- The Xbox lighting shaders are adapted from CoCFix by Peter Lockett ([cerwym](https://github.com/cerwym)), MIT license.
 - FFmpeg (LGPL 2.1): https://ffmpeg.org. The app has the FFmpeg libraries as separate dylibs in `Contents/Frameworks`.
 - LLVM (Apache 2.0 with LLVM exception): https://llvm.org. The app uses clang and lld to set up the game on your Mac.
 - Capstone (BSD): https://www.capstone-engine.org.

@@ -32,6 +32,19 @@ void rt_post_message(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     void rt_wait_kick(void);   // kernel32.c: wake MsgWaitForMultipleObjects
     rt_wait_kick();
 }
+// game projects: the keyboard and mouse messages that wait in the queue are dropped
+void rt_drop_input_messages(void) {
+    pthread_mutex_lock(&q_mu);
+    int n = (qt - qh + 256) % 256, to = qh;
+    for (int i = 0, at = qh; i < n; i++, at = (at + 1) % 256) {
+        uint32_t m = queue[at].msg;
+        if ((m >= 0x0100 && m <= 0x0109) || (m >= 0x0200 && m <= 0x020E)) continue;
+        queue[to] = queue[at];
+        to = (to + 1) % 256;
+    }
+    qt = to;
+    pthread_mutex_unlock(&q_mu);
+}
 static int queue_nonempty(void) {
     pthread_mutex_lock(&q_mu); int r = qh != qt; pthread_mutex_unlock(&q_mu);
     return r;

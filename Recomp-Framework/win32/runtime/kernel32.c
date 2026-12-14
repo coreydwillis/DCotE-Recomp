@@ -1,6 +1,7 @@
 // kernel32 for 32-bit guests: handles, synchronization, threads, files (with overlapped and ReadFileEx/APC I/O),
 // memory, time, INI files.
 #include "rt32.h"
+#include "rt_enh.h"
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -173,6 +174,7 @@ SHIM(kernel32_CloseHandle, 1) {
     pthread_mutex_lock(&h_mu);
     Handle *o = hget(ARG(0));
     if (o) {
+        if (o->type == H_FILE && rt_file_closed) rt_file_closed(ARG(0));
         if (o->fd >= 0) close(o->fd);
         if (o->dir) closedir(o->dir);
         if (o->type != H_THREAD || o->done) o->type = H_FREE;   // a running thread keeps its slot until it exits
@@ -335,10 +337,19 @@ static uint32_t file_error(void) {
     }
 }
 static int trace_files = -1;
+void (*rt_file_opened)(uint32_t handle, int fd, const char *path, int redirected);
+void (*rt_file_read)(uint32_t handle, uint64_t offset, uint8_t *bytes, uint32_t n);
+void (*rt_file_closed)(uint32_t handle);
 static uint32_t create_file(const char *win, uint32_t access, uint32_t disp, uint32_t flags) {
     if (trace_files < 0) trace_files = getenv("RT_TRACE_FILES") != NULL;
     if (!win) { LAST_ERROR = ERROR_PATH_NOT_FOUND; return INVALID_HANDLE; }
-    char p[1024]; rt_host_path(win, p, sizeof p);
+    char p[1024], own[1024]; rt_host_path(win, p, sizeof p);
+    int reads = !(access & 0x40000000u) && disp == 3, redirected = 0;
+    if (reads) {
+        memcpy(own, p, sizeof own);
+        rt_host_read_path(win, p, sizeof p);
+        redirected = strcmp(own, p) != 0;
+    }
     int o = (access & 0x40000000u) ? ((access & 0x80000000u) ? O_RDWR : O_WRONLY) : O_RDONLY;
     switch (disp) {
     case 1: o |= O_CREAT | O_EXCL; break;    // CREATE_NEW
@@ -359,6 +370,7 @@ static uint32_t create_file(const char *win, uint32_t access, uint32_t disp, uin
     uint32_t h = hnew(H_FILE); Handle *hd = hget(h);
     hd->fd = fd; hd->overlapped = (flags & 0x40000000u) != 0;
     if (trace_files) rt_log("[file] CreateFileA %s -> 0x%x%s", p, h, hd->overlapped ? " (overlapped)" : "");
+    if (reads && rt_file_opened) rt_file_opened(h, fd, p, redirected);
     LAST_ERROR = (disp == 2 || disp == 4) ? 0 : 0;
     return h;
 }
@@ -382,7 +394,9 @@ SHIM(kernel32_ReadFile, 5) {
     WATCH_BULK(buf, n, "ReadFile");
     if (trace_files > 0) rt_log("[file] ReadFile h=0x%x n=%u ov=%s off=%lld event=0x%x (from 0x%x)", ARG(0), n, ov ? "yes" : "no",
                                 ov ? (long long)ov_offset(ov) : -1ll, ov ? rd32(ov + 16) : 0, rd32(c->esp));
+    off_t at = !rt_file_read ? 0 : ov ? (off_t)ov_offset(ov) : lseek(f->fd, 0, SEEK_CUR);
     ssize_t r = ov ? pread(f->fd, G2H(buf), n, ov_offset(ov)) : read(f->fd, G2H(buf), n);
+    if (rt_file_read && r > 0 && at >= 0) rt_file_read(ARG(0), (uint64_t)at, G2H(buf), (uint32_t)r);
     if (r < 0) { LAST_ERROR = file_error(); return 0; }
     if (outp) wr32(outp, (uint32_t)r);
     if (ov) {
@@ -398,6 +412,7 @@ SHIM(kernel32_ReadFileEx, 5) {
     WATCH_BULK(buf, n, "ReadFileEx");
     if (trace_files > 0) rt_log("[file] ReadFileEx h=0x%x n=%u off=%lld (from 0x%x)", ARG(0), n, (long long)ov_offset(ov), rd32(c->esp));
     ssize_t r = pread(f->fd, G2H(buf), n, ov_offset(ov));
+    if (rt_file_read && r > 0) rt_file_read(ARG(0), (uint64_t)ov_offset(ov), G2H(buf), (uint32_t)r);
     uint32_t err = r < 0 ? file_error() : (r == 0 && n ? ERROR_HANDLE_EOF : 0);
     wr32(ov + 0, err ? 0xC0000011u : 0); wr32(ov + 4, r > 0 ? (uint32_t)r : 0);
     apc_queue(done, err, r > 0 ? (uint32_t)r : 0, ov);
@@ -447,7 +462,7 @@ SHIM(kernel32_GetFileSize, 2) {
 static uint32_t attrs_of(struct stat *st) { return S_ISDIR(st->st_mode) ? 0x10 : 0x80; }   // DIRECTORY / NORMAL
 SHIM(kernel32_GetFileAttributesA, 1) {
     char p[1024]; struct stat st;
-    if (stat(rt_host_path(STR(0), p, sizeof p), &st)) { LAST_ERROR = file_error(); return 0xFFFFFFFFu; }
+    if (stat(rt_host_read_path(STR(0), p, sizeof p), &st)) { LAST_ERROR = file_error(); return 0xFFFFFFFFu; }
     return attrs_of(&st);
 }
 SHIM(kernel32_DeleteFileA, 1) { char p[1024]; if (unlink(rt_host_path(STR(0), p, sizeof p))) { LAST_ERROR = file_error(); return 0; } return 1; }
@@ -502,7 +517,7 @@ static int find_next(Handle *f, uint32_t fd) {
     return 0;
 }
 SHIM(kernel32_FindFirstFileA, 2) {
-    char p[1024]; rt_host_path(STR(0), p, sizeof p);
+    char p[1024]; rt_host_read_path(STR(0), p, sizeof p);
     char *slash = strrchr(p, '/');
     uint32_t h = hnew(H_FIND); Handle *f = hget(h);
     if (slash) { *slash = 0; snprintf(f->dirpath, sizeof f->dirpath, "%s", *p ? p : "/"); snprintf(f->pattern, sizeof f->pattern, "%s", slash + 1); }
@@ -1042,7 +1057,7 @@ static uint32_t date_time_format(CPU *c, int time) {
     else { uint32_t tmp = gmalloc(16); systime_now(tmp, 1); for (int i = 0; i < 8; i++) st[i] = rd16(tmp + 2u * (uint32_t)i); gfree(tmp); }
     const char *f = fmtp ? (const char *)G2H(fmtp) : NULL;
     if (!f) {
-        if (time) f = (fl & 2) ? "h:mm tt" : "h:mm:ss tt";   // TIME_NOSECONDS
+        if (time) f = rt_options.time24 && !(fl & 3) ? "H:mm:ss" : (fl & 2) ? "h:mm tt" : "h:mm:ss tt";   // TIME_NOSECONDS
         else f = (fl & 2) ? "dddd, MMMM dd, yyyy" : "M/d/yyyy";   // DATE_LONGDATE
     }
     if (time && (fl & 8)) f = "H:mm:ss";   // TIME_FORCE24HOURFORMAT

@@ -87,6 +87,9 @@ jobs:
           case "$out" in "error This folder has no Engine/CoCMainWin32.exe."*) ;; *) exit 1 ;; esac
           du -sh "$app"
 
+      - name: Check the patches
+        run: python3 .github/scripts/check_patches.py . CoC-Recomp/build/llvm/bin/llvm "CoC-Recomp/build/DCoTE Recomp.app/Contents/MacOS/DCoTERecomp"
+
       - name: Package
         working-directory: CoC-Recomp/build
         run: |

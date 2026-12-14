@@ -1791,7 +1791,7 @@ static uint32_t fsf_Load(CPU *c, ComObj *s, const ComMethod *m) {
     r->wpath[n] = 0;
     char win[1100], host[1200];
     w_to_utf8(r->wpath, win, sizeof win);
-    uint32_t e = reader_load(r, rt_host_path(win, host, sizeof host));
+    uint32_t e = reader_load(r, rt_host_read_path(win, host, sizeof host));
     if (e != S_OK) return e;
     r->npins = 0;
     if (r->vs >= 0) { Pin *p = &r->pin[r->npins++]; p->r = r; p->video = 1; p->f.qi = pin_qi; facet_wrap(&p->f, &r->own, &rd_pin_cls); }

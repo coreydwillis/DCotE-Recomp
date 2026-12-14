@@ -10,18 +10,17 @@
 // of these controls has string IDs from TXT_BASE; the game's string lookup (0x4b3db0, CoCStringManager) gives this
 // file's text for them. patches.txt has the hook points: the five menu hooks, the intro videos (0x4b235c) and the
 // subtitle size (0x4c43fa, 0x4c44d4), the field of view of the player camera (0x4352c0) and the aspect ratio of the
-// camera projections (0x4347e9), and the intensity of the visual sanity effects (0x55d88e, 0x55e01d, 0x55f08d, 0x55f35d,
+// camera projections (0x4347e9), and the intensity of the visual sanity effects (0x55e01d, 0x55f08d, 0x55f35d,
 // 0x55f58f).
 //
 // The settings are saved to Enhancements.cfg in the data folder (key=value lines) when a value changes. The Dark
 // Corners of the Earth Launcher reads and writes the same file before the game starts. It leaves lines it doesn't know.
 // Anisotropic filtering is always 16x and is not in the menu (the file can set another value).
-// Reduced banding and the gamepad are always on and are not in the menu or the file.
-// Defaults: headphone audio, anti-aliasing, global illumination, ambient occlusion, tone mapping, HDR, contact shadows, bloom, sharp character
-// shadows and skip intro videos off; subtitles at the game's size; the game's field of view, sanity effects and film grain; Max Brightness
-// (HDR) 0 (1000 nits) and Brightness (HDR) 0 (300 nits).
+// Reduced banding is always on and is not in the menu or the file.
+// Defaults: coc_enh_keys and coc_cfg_keys (settings.c).
 #include "rt32.h"
 #include "enhance.h"
+#include "fixes.h"
 #include <errno.h>
 #include <stddef.h>
 #include <string.h>
@@ -66,22 +65,24 @@ extern void (*rt_dinput_poll_hook)(void);   // dinput8.c
 // ---- text ----
 #define TXT_BASE 0xE000u
 enum { T_TITLE, T_GAME, T_2X, T_AO, T_OFF, T_LOW, T_MEDIUM, T_HIGH, T_ON,
-       T_TONEMAP, T_HDR, T_CONTACT, T_SKIP, T_BLOOM, T_SHADOWS, T_SUBS, T_125, T_150, T_175,
-       T_CALIB, T_PEAK, T_PAPER, T_FOV, T_110, T_120, T_130, T_140, T_SANITY, T_S75, T_S50, T_S25, T_AA, T_HRTF, T_RAWMOUSE, T_GI, T_GRAIN,
+       T_TONEMAP, T_HDR, T_CONTACT, T_SKIP, T_BLOOM, T_SHADOWS, T_SUBS, T_RECOMMENDED, T_ALL,
+       T_CALIB, T_PEAK, T_PAPER, T_FOV, T_SANITY, T_S75, T_S50, T_S25, T_AA, T_HRTF, T_RAWMOUSE, T_GI, T_GRAIN,
        T_AA_NATIVE, T_AA_QUALITY, T_AA_BALANCED, T_AA_PERF, T_TSR_NATIVE, T_TSR_QUALITY, T_TSR_BALANCED, T_TSR_PERF,
        T_NITS0, T_NITS_END = T_NITS0 + RT_ENH_HDR_PEAKS - 1,     // the values of RT_ENH_HDR_PEAK_NITS
        T_BRI0, T_BRI_END = T_BRI0 + RT_ENH_HDR_PAPERS - 1,       // the values of RT_ENH_HDR_PAPER_NITS
+       T_FOV0, T_FOV_END = T_FOV0 + 11,                          // 50% .. 160%
+       T_SUB0, T_SUB_END = T_SUB0 + 6,                           // 50% .. 200%
        T_COUNT };
 static const char *const txt[T_COUNT] = {
     [T_TITLE] = "Enhancements", [T_GAME] = "Game", [T_2X] = "2x", [T_AO] = "Ambient Occlusion", [T_OFF] = "Off", [T_LOW] = "Low",
     [T_MEDIUM] = "Medium", [T_HIGH] = "High", [T_ON] = "On", [T_TONEMAP] = "GT7 Tone Mapping", [T_HDR] = "HDR Output",
     [T_CONTACT] = "Contact Shadows", [T_SKIP] = "Skip Intro Videos", [T_BLOOM] = "Bloom",
     [T_SHADOWS] = "Sharp Character Shadows (restart)",
-    [T_SUBS] = "Subtitle Size", [T_125] = "1.25x", [T_150] = "1.5x", [T_175] = "1.75x",
+    [T_SUBS] = "Subtitle Size", [T_RECOMMENDED] = "Recommended", [T_ALL] = "All",
     [T_CALIB] = "HDR Calibration", [T_PEAK] = "Max Brightness (HDR)", [T_PAPER] = "Brightness (HDR)",
-    [T_FOV] = "Field of View", [T_110] = "110%", [T_120] = "120%", [T_130] = "130%", [T_140] = "140%",
-    [T_SANITY] = "Sanity Effects", [T_S75] = "75%", [T_S50] = "50%", [T_S25] = "25%",
-    [T_AA] = "Anti-Aliasing", [T_HRTF] = "Headphone Audio (HRTF)", [T_RAWMOUSE] = "Raw Mouse Input",
+    [T_FOV] = "Field of View", 
+    [T_SANITY] = "View Distortion", [T_S75] = "75%", [T_S50] = "50%", [T_S25] = "25%",
+    [T_AA] = "Anti-Aliasing", [T_HRTF] = "Headphone Audio (HRTF)", [T_RAWMOUSE] = "Modern Mouse",
     [T_GI] = "Global Illumination (RTGI)", [T_GRAIN] = "Film Grain",
     // Anti-Aliasing: MetalFX or MTSR, anti-aliasing at the size of the screen, or upscaling from 1/1.5, 1/1.7 or 1/2 of it
     [T_AA_NATIVE] = "MetalFX Native", [T_AA_QUALITY] = "MetalFX Quality (1.5x)", [T_AA_BALANCED] = "MetalFX Balanced (1.7x)",
@@ -99,6 +100,8 @@ static const char *const txt[T_COUNT] = {
     "-4 (220 nits)", "-3 (240 nits)", "-2 (260 nits)", "-1 (280 nits)", "0 (300 nits)", "+1 (320 nits)",
     "+2 (340 nits)", "+3 (380 nits)", "+4 (420 nits)", "+5 (460 nits)", "+6 (500 nits)", "+7 (540 nits)",
     "+8 (580 nits)", "+9 (610 nits)", "+10 (640 nits)",
+    [T_FOV0] = "50%", "60%", "70%", "80%", "90%", "100%", "110%", "120%", "130%", "140%", "150%", "160%",
+    [T_SUB0] = "50%", "75%", "100%", "125%", "150%", "175%", "200%",
 };
 _Static_assert(T_NITS_END == T_NITS0 + 20 && T_BRI_END == T_BRI0 + 20, "the value texts follow rt_enh.h");
 static uint32_t txt_guest[T_COUNT];
@@ -123,29 +126,51 @@ const CocEnhKey coc_enh_keys[] = {
     {"tone_mapping", offsetof(RtEnh, tonemap), 1, 0},
     {"hdr", offsetof(RtEnh, hdr), 1, 0},
     {"contact_shadows", offsetof(RtEnh, contact), 1, 0},
-    {"skip_intro", offsetof(RtEnh, skip_intro), 1, 0},
     {"bloom", offsetof(RtEnh, bloom), 3, 0},
     {"sharp_character_shadows", offsetof(RtEnh, shadows), 1, 0},
-    {"subtitle_size", offsetof(RtEnh, sub_scale), 4, 0},
     {"hdr_max_brightness", offsetof(RtEnh, hdr_peak), RT_ENH_HDR_PEAKS - 1, RT_ENH_HDR_DEFAULT},   // 0: 1000 nits
     {"hdr_brightness", offsetof(RtEnh, hdr_paper), RT_ENH_HDR_PAPERS - 1, RT_ENH_HDR_DEFAULT},     // 0: 300 nits
-    {"field_of_view", offsetof(RtEnh, fov), 4, 0},
-    {"sanity_effects", offsetof(RtEnh, sanity), 4, 0},
     {"anti_aliasing", offsetof(RtEnh, aa), RT_ENH_AA_MAX, 0},   // MetalFX 1: native, 2 .. 4: upscaling; MTSR 5 .. 8
     {"headphone_audio", offsetof(RtEnh, hrtf), 1, 0},
-    {"raw_mouse_input", offsetof(RtEnh, raw_mouse), 1, 0},
     {"global_illumination", offsetof(RtEnh, gi), 3, 0},
     {"film_grain", offsetof(RtEnh, grain), 1, 0},   // 0: the game's film grain; 1: off
+    // Menu settings of which the file has a finer value (fixes.h): here is the nearest step for the menus. The names are
+    // those of earlier versions; the file is read with them once and then has the new ones.
+    {"field_of_view", offsetof(RtEnh, fov), 11, 0},
+    {"subtitle_size", offsetof(RtEnh, sub_scale), 6, 0},
+    {"sanity_effects", offsetof(RtEnh, sanity), 4, 0},
+    {"skip_intro", offsetof(RtEnh, skip_intro), 2, 0},
+    {"raw_mouse_input", offsetof(RtEnh, raw_mouse), 1, 0},
 };
-enum { K_ANISO, K_AO, K_TONEMAP, K_HDR, K_CONTACT, K_SKIP, K_BLOOM, K_SHADOWS, K_SUBS, K_PEAK, K_PAPER, K_FOV, K_SANITY, K_AA, K_HRTF, K_RAWMOUSE, K_GI, K_GRAIN };
+enum { K_ANISO, K_AO, K_TONEMAP, K_HDR, K_CONTACT, K_BLOOM, K_SHADOWS, K_PEAK, K_PAPER, K_AA, K_HRTF, K_GI, K_GRAIN,
+       K_FOV, K_SUBS, K_SANITY, K_SKIP, K_RAWMOUSE };
+#define NFILE K_FOV                      // the settings before this one are in the file
 // keys of earlier versions: settings that are now always on (gamepad, reduced_banding, temporal_accumulation) and the
 // HDR calibration of other steps (hdr_peak: 400 .. 4000 nits; hdr_paper_white: a percentage of the SDR white of macOS).
 // The loader skips them, and the next save leaves them out.
 static const char *const retired_keys[] = {"gamepad", "reduced_banding", "hdr_peak", "hdr_paper_white", "temporal_accumulation"};
 #define NKEYS (sizeof coc_enh_keys / sizeof coc_enh_keys[0])
 static const CocEnhKey *const keys = coc_enh_keys;
-const size_t coc_enh_nkeys = NKEYS;
+const size_t coc_enh_nkeys = NFILE;
+_Static_assert(NKEYS == K_RAWMOUSE + 1, "K_ follows coc_enh_keys");
 static int32_t *field(RtEnh *e, size_t i) { return (int32_t *)((char *)e + keys[i].off); }
+static int32_t *cfg_field(size_t i) { return (int32_t *)((char *)&coc_cfg + coc_cfg_keys[i].off); }
+static int32_t step(int32_t v, int32_t first, int32_t by, int32_t max) { v = (v - first + by / 2) / by; return v < 0 ? 0 : v > max ? max : v; }
+// the menu steps from the values of the file, and the values of the file from a step that a menu changed
+static void steps_from_cfg(RtEnh *e) {
+    e->fov = step(coc_cfg.fov, 50, 10, 11);
+    e->sub_scale = step(coc_cfg.sub_size, 50, 25, 6);
+    e->sanity = 4 - step(coc_cfg.distortion, 0, 25, 4);
+    e->skip_intro = coc_cfg.intros == INTRO_ALL ? 2 : coc_cfg.intros ? 1 : 0;
+    e->raw_mouse = coc_cfg.modern_mouse;
+}
+static void cfg_from_steps(const RtEnh *e, const RtEnh *old) {
+    if (e->fov != old->fov) coc_cfg.fov = 50 + 10 * e->fov;
+    if (e->sub_scale != old->sub_scale) coc_cfg.sub_size = 50 + 25 * e->sub_scale;
+    if (e->sanity != old->sanity) coc_cfg.distortion = 100 - 25 * e->sanity;
+    if (e->skip_intro != old->skip_intro) coc_cfg.intros = (const int32_t[]){0, INTRO_RECOMMENDED, INTRO_ALL}[e->skip_intro];
+    coc_cfg.modern_mouse = e->raw_mouse;
+}
 static int32_t cfield(const RtEnh *e, size_t i) { return *(const int32_t *)((const char *)e + keys[i].off); }
 static int cfg_path(char *p, size_t n) { int r = snprintf(p, n, "%s/Enhancements.cfg", rt_data_dir); return r > 0 && (size_t)r < n; }
 
@@ -158,7 +183,8 @@ int coc_enh_write(const RtEnh *e, char *problem, size_t n) {
     FILE *f = fopen(tmp, "w");
     if (!f) { snprintf(problem, n, "The settings file %s cannot be written (%s).", tmp, strerror(errno)); return 0; }
     int bad = fprintf(f, "# Call of Cthulhu DCoTE recompilation: enhancement settings (Options > Enhancements)\n") < 0;
-    for (size_t i = 0; i < NKEYS; i++) bad |= fprintf(f, "%s=%d\n", keys[i].key, cfield(e, i)) < 0;
+    for (size_t i = 0; i < NFILE; i++) bad |= fprintf(f, "%s=%d\n", keys[i].key, cfield(e, i)) < 0;
+    for (size_t i = 0; i < coc_cfg_nkeys; i++) bad |= fprintf(f, "%s=%d\n", coc_cfg_keys[i].key, *cfg_field(i)) < 0;
     int e1 = errno;
     if (fclose(f) != 0) { bad = 1; e1 = errno; }
     if (bad) { snprintf(problem, n, "The settings file %s cannot be written (%s).", tmp, strerror(e1)); remove(tmp); return 0; }
@@ -174,17 +200,10 @@ static void cfg_save(void) {
     char problem[1400];
     if (!coc_enh_write(rt_enh, problem, sizeof problem)) { rt_log("[enh] %s The settings are not saved.", problem); return; }
     saved = *rt_enh;
-    if (rt_verbose) rt_log("[enh] settings saved: aniso %d, ao %d, tonemap %d, hdr %d, contact %d, skip_intro %d, "
-                           "bloom %d, shadows %d, subtitle size %d, hdr max brightness %d, hdr brightness %d, field of view %d, sanity effects %d, anti-aliasing %d, headphone audio %d, raw mouse input %d, global illumination %d, film grain %d",
-                           rt_enh->aniso,
-                           rt_enh->ao, rt_enh->tonemap, rt_enh->hdr, rt_enh->contact, rt_enh->skip_intro, rt_enh->bloom,
-                           rt_enh->shadows, rt_enh->sub_scale, rt_enh->hdr_peak, rt_enh->hdr_paper, rt_enh->fov, rt_enh->sanity, rt_enh->aa, rt_enh->hrtf, rt_enh->raw_mouse, rt_enh->gi, rt_enh->grain);
+    if (rt_verbose) rt_log("[enh] settings saved");
 }
-int coc_enh_read(RtEnh *e, char *problem, size_t n) {
-    memset(e, 0, sizeof *e);
-    for (size_t i = 0; i < NKEYS; i++) *field(e, i) = keys[i].def;
-    e->banding = 1;                      // reduced banding: always on
-    e->pad = 1;                          // gamepad input (SDL3): always on
+// the lines of the file; *fine: the file has settings of fixes.h
+static int read_lines(RtEnh *e, char *problem, size_t n, int *fine) {
     char p[1200];
     if (!cfg_path(p, sizeof p)) { snprintf(problem, n, "The path of the settings file is too long."); return 0; }
     FILE *f = fopen(p, "r");
@@ -201,6 +220,19 @@ int coc_enh_read(RtEnh *e, char *problem, size_t n) {
         if (*s == '#' || *s == '\n' || *s == '\r' || !*s) continue;
         char *eq = strchr(s, '=');
         size_t i = NKEYS, r;
+        for (r = 0; eq && r < coc_cfg_nkeys; r++) if ((size_t)(eq - s) == strlen(coc_cfg_keys[r].key) && !strncmp(s, coc_cfg_keys[r].key, (size_t)(eq - s))) break;
+        if (eq && r < coc_cfg_nkeys) {
+            char *num_end = NULL;
+            long v = strtol(eq + 1, &num_end, 10);
+            *fine = 1;
+            if (num_end != eq + 1 && (!*num_end || *num_end == '\n' || *num_end == '\r') && v >= coc_cfg_keys[r].min && v <= coc_cfg_keys[r].max) {
+                *cfg_field(r) = (int32_t)v;
+                continue;
+            }
+            rt_log("[enh] %s line %d is not a valid setting; the line is ignored", p, ln);
+            if (!nbad++) first_bad = ln;
+            continue;
+        }
         if (eq) for (i = 0; i < NKEYS; i++) if ((size_t)(eq - s) == strlen(keys[i].key) && !strncmp(s, keys[i].key, (size_t)(eq - s))) break;
         for (r = 0; eq && i == NKEYS && r < sizeof retired_keys / sizeof retired_keys[0]; r++)
             if ((size_t)(eq - s) == strlen(retired_keys[r]) && !strncmp(s, retired_keys[r], (size_t)(eq - s))) break;
@@ -228,6 +260,21 @@ int coc_enh_read(RtEnh *e, char *problem, size_t n) {
     }
     return 1;
 }
+int coc_enh_read(RtEnh *e, char *problem, size_t n) {
+    memset(e, 0, sizeof *e);
+    for (size_t i = 0; i < NKEYS; i++) *field(e, i) = keys[i].def;
+    for (size_t i = 0; i < coc_cfg_nkeys; i++) *cfg_field(i) = coc_cfg_keys[i].def;
+    int fine = 0, ok = read_lines(e, problem, n, &fine);
+    if (!fine) {   // a file of an earlier version: its steps, where the player changed them
+        if (e->fov) coc_cfg.fov = 100 + 10 * (e->fov > 4 ? 4 : e->fov);
+        if (e->sub_scale) coc_cfg.sub_size = 100 + 25 * (e->sub_scale > 4 ? 4 : e->sub_scale);
+        if (e->sanity) coc_cfg.distortion = 100 - 25 * e->sanity;
+        if (e->skip_intro) coc_cfg.intros = INTRO_ALL;
+    }
+    steps_from_cfg(e);
+    e->banding = 1;                      // reduced banding: always on
+    return ok;
+}
 static void cfg_load(void) {
     char problem[1400];
     coc_enh_read(rt_enh, problem, sizeof problem);   // its problems are logged; the values are the valid ones
@@ -248,6 +295,7 @@ static void input_frame(void) {
         for (size_t i = 0; i < NKEYS; i++)
             if (*field(rt_enh, i) < 0 || *field(rt_enh, i) > keys[i].max)
                 rt_fatal("[enh] the menu wrote %d to setting %s (range 0..%d)", *field(rt_enh, i), keys[i].key, keys[i].max);
+        cfg_from_steps(rt_enh, &saved);
         cfg_save();
     }
     coc_pad_poll();
@@ -255,13 +303,18 @@ static void input_frame(void) {
 
 // patch at 0x4b235c (the start of the game, after the settings): 1 when the intro videos are skipped. The game then
 // takes its own SkipVideos path (CoCSettingsData +0x671) and opens the main menu directly.
-int coc_enh_skip_intro(void) { return rt_enh && rt_enh->skip_intro; }
+int coc_enh_skip_intro(void) { return coc_cfg.intros == INTRO_ALL; }
 
 void coc_enh_init(void) {
     enh_guest = gcalloc(1, sizeof(RtEnh));
     if (!enh_guest) rt_fatal("[enh] out of guest memory for the enhancement settings");
     rt_enh = (RtEnh *)G2H(enh_guest);
     cfg_load();
+    rt_enh->pad = coc_cfg.pad;
+    rt_options = (RtOptions){.width = coc_cfg.width, .height = coc_cfg.height, .windowed = coc_cfg.windowed, .vsync = coc_cfg.vsync,
+        .fps = coc_cfg.fps, .pillarbox = coc_cfg.pillarbox, .cursor = coc_cfg.cursor, .xbox_brightness = coc_cfg.xbox_brightness,
+        .time24 = coc_cfg.time24};
+    coc_fixes_init();
     // the character shadow projector (512x512 R5G6B5 target, no depth buffer, the light's view-projection matrix in
     // c0..c3): the game draws into these targets during the scene
     d3d9_enh_light_pass(512, 512, 23 /* D3DFMT_R5G6B5 */, 0);
@@ -292,16 +345,8 @@ void coc_enh_init(void) {
     // a draw that covers the full width (a background, a fade, the band behind the subtitles) keeps the full width.
     d3d9_enh_ui_vs("Font.vsh", 95);
     rt_dinput_poll_hook = input_frame;
-    static const char *const lvl[] = {"off", "low", "medium", "high"}, *const sub[] = {"game", "1.25x", "1.5x", "1.75x", "2x"};
-    rt_log("[enh] settings: anisotropic filtering %s, ambient occlusion %s, GT7 tone mapping %s, HDR %s (max brightness %s, "
-           "brightness %s), contact shadows %s, bloom %s, sharp character shadows %s, subtitle size %s, skip intro videos %s, field of view %s, sanity effects %s, anti-aliasing %s, headphone audio %s, raw mouse input %s, global illumination %s, film grain %s",
-           (const char *[]){"game", "2x", "4x", "8x", "16x"}[rt_enh->aniso], lvl[rt_enh->ao], rt_enh->tonemap ? "on" : "off",
-           rt_enh->hdr ? "on" : "off", txt[T_NITS0 + rt_enh->hdr_peak], txt[T_BRI0 + rt_enh->hdr_paper],
-           rt_enh->contact ? "on" : "off", lvl[rt_enh->bloom], rt_enh->shadows ? "on" : "off", sub[rt_enh->sub_scale],
-           rt_enh->skip_intro ? "on" : "off", (const char *[]){"game", "110%", "120%", "130%", "140%"}[rt_enh->fov],
-           (const char *[]){"game", "75%", "50%", "25%", "off"}[rt_enh->sanity], (const char *[]){"off", "MetalFX native", "MetalFX quality (1.5x)", "MetalFX balanced (1.7x)", "MetalFX performance (2x)",
-                             "MTSR native", "MTSR quality (1.5x)", "MTSR balanced (1.7x)", "MTSR performance (2x)"}[rt_enh->aa], rt_enh->hrtf ? "HRTF" : "off",
-           rt_enh->raw_mouse ? "on" : "off", lvl[rt_enh->gi], rt_enh->grain ? "off" : "game");
+    for (size_t k = 0; k < NFILE; k++) if (cfield(rt_enh, k) != keys[k].def) rt_log("[enh] %s=%d", keys[k].key, cfield(rt_enh, k));
+    for (size_t k = 0; k < coc_cfg_nkeys; k++) if (*cfg_field(k) != coc_cfg_keys[k].def) rt_log("[enh] %s=%d", coc_cfg_keys[k].key, *cfg_field(k));
 }
 
 // ---- the field of view and the aspect ratio ----
@@ -312,15 +357,13 @@ void coc_enh_init(void) {
 // view does not change, so a wider screen shows more at the sides.
 // The player camera (CoCPlayerFovManager, 0x549209 -> 0x4352c0) gets its field of view (the game: 55 degrees, 1 to
 // 120) times the Field of View setting. Cut scenes and the game's other cameras keep their field of view.
-static const float fov_scale[] = {1.0f, 1.1f, 1.2f, 1.3f, 1.4f};
-
 // patch at 0x4352c0: the field of view (degrees, as float bits) that the player camera sets
 uint32_t coc_enh_player_fov(uint32_t bits) {
-    if (!rt_enh || rt_enh->fov == 0) return bits;
+    if (coc_cfg.fov == 100) return bits;
     float f;
     memcpy(&f, &bits, sizeof f);
-    if (!(f > 0.0f && f <= 120.0f)) rt_fatal("[enh] the player camera set the field of view %g (the game: 1 to 120)", f);
-    f *= fov_scale[rt_enh->fov];
+    f *= (float)coc_cfg.fov / 100.0f;
+    if (f > 179.0f) f = 179.0f;
     memcpy(&bits, &f, sizeof bits);
     return bits;
 }
@@ -342,24 +385,16 @@ uint32_t coc_enh_aspect(uint32_t bits) {
 // The insanity effects of the game (CoCInsanityEffect classes) with a picture: Black And White (0x55d850), Blurred
 // Vision (0x55e000), Vertigo Blur (0x55f070), Screen Distort (0x55f340) and Camera Motion Blur (0x55f4c0). Each Start
 // (vtable slot 9) gets an intensity from 0 to 1 and gives it to the camera effect of its id (1, 9, 0xe, 0xd, 0xc) with
-// that effect's set-intensity function (vtable +0x10, 0x4649c0). Stop gives 0. The patches multiply the intensity just
-// before it goes to the camera effect: Sanity Effects 75%, 50% and 25% make the effects weaker, Off gives 0 (as Stop).
+// that effect's set-intensity function (vtable +0x10, 0x4649c0). Stop gives 0. The patches multiply the intensity by View
+// Distortion just before it goes to the camera effect; Black And White keeps its own.
 // The game's sounds, sanity value and other insanity effects do not change.
-static const float sanity_scale[] = {1.0f, 0.75f, 0.5f, 0.25f, 0.0f};
-
-// patches at 0x55d88e, 0x55e01d, 0x55f08d, 0x55f35d (the intensity argument of Start) and 0x55f58f (the intensity that
+// patches at 0x55e01d, 0x55f08d, 0x55f35d (the intensity argument of Start) and 0x55f58f (the intensity that
 // Camera Motion Blur gives): the intensity (float bits) that the camera effect gets
 uint32_t coc_enh_sanity(uint32_t bits) {
-    if (!rt_enh || rt_enh->sanity == 0) return bits;
     float f;
     memcpy(&f, &bits, sizeof f);
-    float r = f * sanity_scale[rt_enh->sanity];
-    static int logged = -1;
-    if (f > 0.0f && logged != rt_enh->sanity) {
-        rt_log("[enh] sanity effect intensity %.3f -> %.3f (Sanity Effects %s)", f, r, txt[(int[]){T_GAME, T_S75, T_S50, T_S25, T_OFF}[rt_enh->sanity]]);
-        logged = rt_enh->sanity;
-    }
-    memcpy(&bits, &r, sizeof bits);
+    f *= (float)coc_cfg.distortion / 100.0f;
+    memcpy(&bits, &f, sizeof bits);
     return bits;
 }
 
@@ -378,16 +413,15 @@ static uint32_t gcall(CPU *c, uint32_t fn, uint32_t self, int n, const uint32_t 
 // ---- the subtitle size ----
 // The game's subtitle layout (0x4c4590) copies CharacterHeight (CoCSettingsData +0x618, the text height as a part of
 // the screen height) into the subtitle object; the panel position, the speaker name and the text follow from it.
-static const float sub_size[] = {1.0f, 1.25f, 1.5f, 1.75f, 2.0f};
 static int32_t sub_laid_out;             // the subtitle_size of the last layout
 
 // patch at 0x4c43fa (mov edx, [eax+0x618]): the CharacterHeight bits that the layout uses
 uint32_t coc_enh_sub_height(uint32_t bits) {
-    sub_laid_out = rt_enh ? rt_enh->sub_scale : 0;
+    sub_laid_out = coc_cfg.sub_size;
     float h;
     memcpy(&h, &bits, sizeof h);
     float g = h;
-    h *= sub_size[sub_laid_out];
+    h *= (float)sub_laid_out / 100.0f;
     if (rt_verbose) rt_log("[enh] subtitle layout: character height %.4f -> %.4f", g, h);
     memcpy(&bits, &h, sizeof bits);
     return bits;
@@ -397,9 +431,9 @@ uint32_t coc_enh_sub_height(uint32_t bits) {
 // game's layout runs again before the new subtitle shows. The layout resets the panel and the current priority,
 // which the show then sets for the new subtitle.
 void coc_enh_sub_show(CPU *c, uint32_t subtitles) {
-    if (!rt_enh || rt_enh->sub_scale == sub_laid_out) return;
+    if (coc_cfg.sub_size == sub_laid_out) return;
     CALL0(G_SUB_LAYOUT, subtitles);
-    if (rt_verbose) rt_log("[enh] subtitle layout again: size %s", (const char *[]){"game", "1.25x", "1.5x", "1.75x", "2x"}[sub_laid_out]);
+    if (rt_verbose) rt_log("[enh] subtitle layout again: size %d%%", sub_laid_out);
 }
 
 static uint32_t menu_name, calib_name;   // "ENHANCEDOPTIONS" and "HDRCALIBRATION" in guest memory
@@ -468,7 +502,9 @@ static void menu_rects(CPU *c, uint32_t menu, int rows) {
 // the Back row was on the image. The rectangles of the menu (the game's (0.28, 0.33, 0.72, 0.73) and
 // (0.28, 0.25, 0.72, 0.32)) move up by one row, so that the Back row is above the image again.
 void coc_enh_add_video(CPU *c, uint32_t menu) {
-    add_enum(c, menu, T_SUBS, (const int[]){T_GAME, T_125, T_150, T_175, T_2X}, 5, K_SUBS);
+    int sizes[7];
+    for (int i = 0; i < 7; i++) sizes[i] = T_SUB0 + i;
+    add_enum(c, menu, T_SUBS, sizes, 7, K_SUBS);
     const float r[8] = {0.28f, 0.33f - ROW_SPACING, 0.72f, 0.73f - ROW_SPACING,    // the rows
                         0.28f, 0.25f - ROW_SPACING, 0.72f, 0.32f - ROW_SPACING};   // the title
     uint32_t g = gcalloc(1, sizeof r);
@@ -517,7 +553,9 @@ static void menu_register(CPU *c, uint32_t name, uint32_t menu) {
 // patch at 0x4123f1 (the end of the SOUNDOPTIONS builder): the Enhancements menu and the HDR Calibration menu
 void coc_enh_build_menu(CPU *c) {
     uint32_t menu = menu_new(c, T_TITLE, S_OPTIONS, ENH_SETTINGS + 1, -1.0f);   // the settings and the Back row
-    add_enum(c, menu, T_FOV, (const int[]){T_GAME, T_110, T_120, T_130, T_140}, 5, K_FOV);
+    int fovs[12];
+    for (int i = 0; i < 12; i++) fovs[i] = T_FOV0 + i;
+    add_enum(c, menu, T_FOV, fovs, 12, K_FOV);
     add_enum(c, menu, T_SANITY, (const int[]){T_GAME, T_S75, T_S50, T_S25, T_OFF}, 5, K_SANITY);
     add_enum(c, menu, T_GRAIN, (const int[]){T_GAME, T_OFF}, 2, K_GRAIN);
     add_enum(c, menu, T_AA, (const int[]){T_OFF, T_AA_NATIVE, T_AA_QUALITY, T_AA_BALANCED, T_AA_PERF,
@@ -531,7 +569,7 @@ void coc_enh_build_menu(CPU *c) {
     add_enum(c, menu, T_CONTACT, (const int[]){T_OFF, T_ON}, 2, K_CONTACT);
     add_enum(c, menu, T_BLOOM, (const int[]){T_OFF, T_LOW, T_MEDIUM, T_HIGH}, 4, K_BLOOM);
     add_enum(c, menu, T_SHADOWS, (const int[]){T_OFF, T_ON}, 2, K_SHADOWS);
-    add_enum(c, menu, T_SKIP, (const int[]){T_OFF, T_ON}, 2, K_SKIP);
+    add_enum(c, menu, T_SKIP, (const int[]){T_OFF, T_RECOMMENDED, T_ALL}, 3, K_SKIP);
     menu_register(c, name_guest(), menu);
     rt_log("[enh] menu ENHANCEDOPTIONS registered (%d settings)", ENH_SETTINGS);
 
