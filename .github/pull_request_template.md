@@ -13,6 +13,7 @@ What you tested, on which system, and how. If the change affects the game, inclu
 Leave a box empty if it doesn't apply.
 
 - [ ] The change works, or has no effect, on both macOS and Linux
+- [ ] A fix is also in the Windows version, with a linked pull request, or the summary says why it isn't needed there
 - [ ] Tried with the game
 - [ ] New or changed patches have a comment with the instruction they replace
 - [ ] New settings match the Windows launcher, and the launcher has a linked pull request
