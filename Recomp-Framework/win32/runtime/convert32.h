@@ -25,8 +25,8 @@
 typedef struct {
     const char *exe;        // the player's executable
     const char *conv_dir;   // the conversion folder of the app
-    const char *llvm;       // the clang and lld of the app (one binary: `llvm clang`, `llvm ld64.lld`)
-    const char *loader;     // the app binary (-bundle_loader)
+    const char *llvm;       // the clang and lld of the app (one binary: `llvm clang`, `llvm ld64.lld`; on Linux, the folder with clang and ld.lld)
+    const char *loader;     // the app binary (-bundle_loader; not on Linux, where the game code finds its functions as it loads)
     const char *out;        // the game bundle to make: <Converted>/<conversion ID>/game.bundle
     atomic_int *cancel;     // optional: nonzero stops the conversion (the result is 0, why: "cancelled")
     // optional: the part of the work that is done, 0 to 1. Called from other threads.
