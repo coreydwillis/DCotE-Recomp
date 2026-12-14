@@ -6,7 +6,8 @@ import pathlib, re, subprocess, sys, tempfile
 
 repo, llvm, app = pathlib.Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3]
 compiler = pathlib.Path(llvm).name
-command = [llvm, "clang", "-target", "arm64-apple-macos26.0"] if compiler == "llvm" else [llvm, "-target", "x86_64-linux-gnu", "-fPIC"]
+command = [llvm, "clang", "-target", "arm64-apple-macos26.0"] if compiler == "llvm" else [llvm, "-target", "x86_64-linux-gnu", "-fPIC",
+    "-isystem", pathlib.Path(llvm).parents[1] / "Resources/conversion/clang/include"]   # the compiler's own headers
 w32 = repo / "Recomp-Framework/win32"
 code, externs, calls = [], set(), set()
 for line in (repo / "CoC-Recomp/patches.txt").read_text().splitlines():
