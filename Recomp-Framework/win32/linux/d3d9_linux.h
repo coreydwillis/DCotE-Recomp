@@ -51,6 +51,9 @@ void pace() {
 }
 
 IDirect3DDevice9 *device_of(ComObj *self) { return reinterpret_cast<IDirect3DDevice9 *>(reinterpret_cast<Wrap *>(self)->host); }
+}   // namespace
+#include "d3d9_draw.h"
+namespace {
 uint32_t m_CreateDevice(CPU *c, ComObj *self, const ComMethod *m) {
     auto *d = reinterpret_cast<IDirect3D9 *>(reinterpret_cast<Wrap *>(self)->host);
     if (!M(5) || !M(6)) return (uint32_t)D3DERR_INVALIDCALL;
@@ -60,7 +63,7 @@ uint32_t m_CreateDevice(CPU *c, ComObj *self, const ComMethod *m) {
     // DXVK makes its own threads, and the game's float settings are in its CPU state, not in the processor
     HRESULT hr = d->CreateDevice(M(1), (D3DDEVTYPE)M(2), host_window(M(3)), M(4) | D3DCREATE_FPU_PRESERVE, &pp, &dev);
     wr32(M(6), SUCCEEDED(hr) ? wrap(dev, 'd') : 0);
-    if (SUCCEEDED(hr)) pp_to_guest(M(5), &pp);
+    if (SUCCEEDED(hr)) { pp_to_guest(M(5), &pp); ramp_reset(); }
     else rt_log("[d3d9] CreateDevice failed (0x%x)", (unsigned)hr);
     return (uint32_t)hr;
 }
@@ -68,12 +71,14 @@ uint32_t m_Reset(CPU *c, ComObj *self, const ComMethod *m) {
     if (!M(1)) return (uint32_t)D3DERR_INVALIDCALL;
     D3DPRESENT_PARAMETERS pp = {};
     pp_to_host(M(1), screen.pp[7], &pp);
+    ramp_release();
     HRESULT hr = device_of(self)->Reset(&pp);
     if (SUCCEEDED(hr)) pp_to_guest(M(1), &pp);
     else rt_log("[d3d9] Reset failed (0x%x)", (unsigned)hr);
     return (uint32_t)hr;
 }
 uint32_t m_Present(CPU *c, ComObj *self, const ComMethod *m) {
+    ramp_apply(device_of(self));
     HRESULT hr = device_of(self)->Present((const RECT *)gp(M(1)), (const RECT *)gp(M(2)), host_window(M(3)), nullptr);
     frame_no++;
     pace();
@@ -117,6 +122,7 @@ uint32_t make_shader(CPU *c, ComObj *self, int ps) {
     void *out = nullptr;
     HRESULT hr = ps ? device_of(self)->CreatePixelShader((const DWORD *)(r ? r : tok), (IDirect3DPixelShader9 **)&out)
                     : device_of(self)->CreateVertexShader((const DWORD *)(r ? r : tok), (IDirect3DVertexShader9 **)&out);
+    if (SUCCEEDED(hr) && !ps) ui_shaders[out] = n && is_ui_shader(tok, n);
     wr32(M(2), SUCCEEDED(hr) ? wrap(out, ps ? 'P' : 'K') : 0);
     return (uint32_t)hr;
 }
