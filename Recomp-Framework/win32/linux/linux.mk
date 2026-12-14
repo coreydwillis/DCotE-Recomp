@@ -99,6 +99,16 @@ test: $(OUT)/run $(OUT)/test/guest.exe $(OUT)/test/audio $(OUT)/test/xml $(OUT)/
 	RT_HEADLESS=1 RT_MUTE=1 RT_VERBOSE=1 RT_INPUT=1:W timeout 90 $(OUT)/run $(OUT)/test/conversion $(LLVM)/bin $(OUT)/test/guest.exe; \
 	    echo "exit status $$?"; cat $(OUT)/test/results.txt
 	grep -q passed $(OUT)/test/results.txt
+	# the same in a window on Wayland, as a player has it
+	rm -f $(OUT)/test/results.txt
+	mkdir -p -m 700 $(OUT)/test/wayland
+	export XDG_RUNTIME_DIR=$(abspath $(OUT)/test/wayland); \
+	    weston --backend=headless --width=1920 --height=1080 --socket=test --idle-time=0 > $(OUT)/test/weston.log 2>&1 & \
+	    for i in 1 2 3 4 5 6 7 8 9 10; do [ -S $(OUT)/test/wayland/test ] || sleep 1; done; \
+	    XDG_RUNTIME_DIR=$(abspath $(OUT)/test/wayland) WAYLAND_DISPLAY=test SDL_VIDEO_DRIVER=wayland RT_MUTE=1 RT_VERBOSE=1 RT_INPUT=1:W \
+	    timeout 90 $(OUT)/run $(OUT)/test/conversion $(LLVM)/bin $(OUT)/test/guest.exe; \
+	    echo "exit status $$?"; kill $$!; cat $(OUT)/test/weston.log $(OUT)/test/results.txt
+	grep -q passed $(OUT)/test/results.txt
 	# without a graphics driver the player gets the reason
 	VK_DRIVER_FILES=/nowhere.json RT_HEADLESS=1 RT_MUTE=1 timeout 90 $(OUT)/run $(OUT)/test/conversion $(LLVM)/bin $(OUT)/test/guest.exe \
 	    > $(OUT)/test/no-vulkan.log 2>&1; echo "exit status $$?"; tail -n 5 $(OUT)/test/no-vulkan.log
