@@ -1,0 +1,25 @@
+name: Feature request
+description: Suggest a new feature, setting, or game fix for macOS or Linux.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the launcher's [Roadmap](https://github.com/coreydwillis/DCotE-Launcher/blob/main/docs/roadmap.md) and the [open issues](https://github.com/coreydwillis/DCotE-Recomp/issues) first.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: What would you like to see?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else?
+      description: Optional. Add links, or what you know about how the game handles this.
