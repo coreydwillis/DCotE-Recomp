@@ -1,6 +1,9 @@
 // A small Windows program that the checks translate and run, because they can't use a game. It writes what works to
 // results.txt. linux.mk builds it with MinGW, without a C library.
+#define CINTERFACE
+#define COBJMACROS
 #include <windows.h>
+#include <d3d9.h>
 
 static HANDLE out;
 static int failed;
@@ -68,6 +71,7 @@ static int files(void) {
 }
 
 static int created, key;
+static HWND main_window;
 static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_CREATE) created = 1;
     if (m == WM_KEYDOWN) key = (int)wp;
@@ -79,6 +83,7 @@ static int window(void) {
     RegisterClassExA(&c);
     HWND w = CreateWindowExA(0, "Test", "Test", WS_OVERLAPPEDWINDOW, 0, 0, 640, 480, NULL, NULL, c.hInstance, NULL);
     if (!w || !created) return 0;
+    main_window = w;
     ShowWindow(w, SW_SHOW);
     // the W key comes from RT_INPUT
     for (DWORD t0 = GetTickCount(); !key && GetTickCount() - t0 < 10000; Sleep(5)) {
@@ -86,6 +91,63 @@ static int window(void) {
         while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageA(&m); }
     }
     return key == 'W';
+}
+
+// Direct3D 9: a blue picture with a red triangle in it, read back
+static IDirect3DDevice9 *device;
+static DWORD pixel(int px, int py) {
+    IDirect3DSurface9 *back = NULL, *copy = NULL;
+    D3DLOCKED_RECT lock;
+    DWORD v = 1;
+    IDirect3DDevice9_GetRenderTarget(device, 0, &back);
+    IDirect3DDevice9_CreateOffscreenPlainSurface(device, 640, 480, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &copy, NULL);
+    if (back && copy && SUCCEEDED(IDirect3DDevice9_GetRenderTargetData(device, back, copy)) &&
+        SUCCEEDED(IDirect3DSurface9_LockRect(copy, &lock, NULL, D3DLOCK_READONLY))) {
+        v = ((DWORD *)((char *)lock.pBits + py * lock.Pitch))[px] & 0xFFFFFF;
+        IDirect3DSurface9_UnlockRect(copy);
+    }
+    if (copy) IDirect3DSurface9_Release(copy);
+    if (back) IDirect3DSurface9_Release(back);
+    return v;
+}
+static int graphics_start(void) {
+    IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
+    D3DPRESENT_PARAMETERS pp = {0};
+    if (!d3d) return 0;
+    pp.BackBufferWidth = 640; pp.BackBufferHeight = 480; pp.BackBufferFormat = D3DFMT_X8R8G8B8; pp.BackBufferCount = 1;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD; pp.hDeviceWindow = main_window; pp.FullScreen_RefreshRateInHz = 60;
+    pp.EnableAutoDepthStencil = TRUE; pp.AutoDepthStencilFormat = D3DFMT_D24S8;
+    return SUCCEEDED(IDirect3D9_CreateDevice(d3d, 0, D3DDEVTYPE_HAL, main_window, D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &device)) &&
+           device && pp.hDeviceWindow == main_window && !pp.Windowed;
+}
+typedef struct { float x, y, z, w; DWORD color; } Vertex;
+static int graphics_draw(void) {
+    static const Vertex v[3] = {{100, 100, 0.5f, 1, 0xFFFF0000}, {500, 100, 0.5f, 1, 0xFFFF0000}, {100, 400, 0.5f, 1, 0xFFFF0000}};
+    IDirect3DVertexBuffer9 *vb = NULL;
+    void *to = NULL;
+    if (!device || FAILED(IDirect3DDevice9_CreateVertexBuffer(device, sizeof v, D3DUSAGE_WRITEONLY, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, D3DPOOL_MANAGED, &vb, NULL)) ||
+        FAILED(IDirect3DVertexBuffer9_Lock(vb, 0, 0, &to, 0))) return 0;
+    for (unsigned i = 0; i < sizeof v / 4; i++) ((volatile DWORD *)to)[i] = ((const DWORD *)v)[i];
+    IDirect3DVertexBuffer9_Unlock(vb);
+    IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF0000FF, 1.0f, 0);
+    IDirect3DDevice9_BeginScene(device);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_LIGHTING, FALSE);
+    IDirect3DDevice9_SetRenderState(device, D3DRS_CULLMODE, D3DCULL_NONE);
+    IDirect3DDevice9_SetFVF(device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    IDirect3DDevice9_SetStreamSource(device, 0, vb, 0, sizeof(Vertex));
+    IDirect3DDevice9_DrawPrimitive(device, D3DPT_TRIANGLELIST, 0, 1);
+    IDirect3DDevice9_EndScene(device);
+    return pixel(150, 150) == 0xFF0000 && pixel(600, 450) == 0x0000FF;
+}
+// a full-screen game asks for 60 Hz: 60 pictures take about a second
+static int graphics_pace(void) {
+    if (!device) return 0;
+    DWORD t0 = GetTickCount();
+    for (int i = 0; i < 60; i++) {
+        IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, 0xFF000000 | (DWORD)i, 1.0f, 0);
+        if (FAILED(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL))) return 0;
+    }
+    return GetTickCount() - t0 >= 900;
 }
 
 void start(void) {
@@ -97,6 +159,9 @@ void start(void) {
     check("threads", threads());
     check("files", files());
     check("a window and a key", window());
+    check("a Direct3D device", graphics_start());
+    check("a triangle", graphics_draw());
+    check("60 pictures a second", graphics_pace());
     say(failed ? "failed\r\n" : "passed\r\n");
     CloseHandle(out);
     ExitProcess((UINT)failed);
