@@ -1,0 +1,63 @@
+# Opens an issue when Alyx-ML's project has changes that aren't in our main branch. Nothing is merged by itself.
+# Runs weekly; run it by hand from the Actions tab.
+name: Upstream watch
+
+on:
+  schedule:
+    - cron: "37 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-watch
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      UPSTREAM: Alyx-ML/Call-of-Cthulhu-Dark-Corners-of-the-Earth-MacOS-Metal
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compare with upstream
+        run: |
+          set -euo pipefail
+          git fetch --quiet --tags "https://github.com/$UPSTREAM.git" main
+          head=$(git rev-parse FETCH_HEAD)
+          base=$(git merge-base HEAD "$head")
+          behind=$(git rev-list --count "HEAD..$head")
+          have=$(git describe --tags --match 'v[0-9]*' --abbrev=0 "$base" 2>/dev/null || echo none)
+          new=$(git describe --tags --match 'v[0-9]*' --abbrev=0 "$head" 2>/dev/null || echo none)
+          echo "Behind by $behind commits. Ours is based on $have (${base:0:7}); upstream is at $new (${head:0:7})."
+          [ "$behind" = 0 ] && exit 0
+          gh label create upstream-update --color 1D76DB --description "Changes in Alyx-ML's project to bring in" --force
+          title="Bring in upstream changes ($new, ${head:0:7})"
+          if gh issue list --state all --label upstream-update --limit 200 --json title --jq '.[].title' | grep -Fq "${head:0:7}"; then
+            echo "An issue already exists."
+            exit 0
+          fi
+          {
+            echo "Alyx-ML's project has $behind commits that aren't in our \`main\` branch."
+            echo
+            echo "- Ours is based on: $have (${base:0:7})"
+            echo "- Upstream is at: $new (${head:0:7})"
+            echo "- Changes: https://github.com/$UPSTREAM/compare/$base...$head"
+            echo
+            echo "## Checklist"
+            echo
+            echo "- [ ] Move the \`upstream\` branch to the new commit, with no changes of our own"
+            echo "- [ ] Merge \`upstream\` into a branch and open a pull request"
+            echo "- [ ] Check that our game fixes still apply"
+            echo "- [ ] Update the version in the launcher"
+          } > body.md
+          # an older open issue is replaced by the new one
+          old=$(gh issue list --state open --label upstream-update --json number --jq '.[].number')
+          gh issue create --title "$title" --label upstream-update --body-file body.md
+          for n in $old; do gh issue close "$n" --comment "Replaced by a newer issue."; done
