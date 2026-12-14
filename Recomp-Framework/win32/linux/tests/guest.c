@@ -29,7 +29,8 @@ static int vectors(void) {
             : "=m"(r) : "m"(x), "m"(y) : "xmm0", "xmm1");
     return r[0] == -4 && r[1] == 6 && r[2] == 0.5f && r[3] == 0.5f;
 }
-// the translator knows a function from a direct call, so these have one as well
+// The translator finds a function by a direct call or by the filler bytes of Microsoft's compiler before it. MinGW has
+// other filler bytes, so each function that Windows or a table calls also has a direct call here.
 static int __attribute__((noinline)) __cdecl twice(int v) { return v * 2; }
 static int __attribute__((noinline)) __cdecl plus7(int v) { return v + 7; }
 static int (__cdecl *volatile table[2])(int) = {twice, plus7};
@@ -39,7 +40,7 @@ static const char *word(int n) {
 
 static volatile LONG count;
 static HANDLE go;
-static DWORD WINAPI worker(void *p) {
+static DWORD __attribute__((noinline)) WINAPI worker(void *p) {
     WaitForSingleObject(go, INFINITE);
     for (int i = 0; i < 100000; i++) InterlockedIncrement(&count);
     return (DWORD)(UINT_PTR)p;
@@ -47,6 +48,7 @@ static DWORD WINAPI worker(void *p) {
 static int threads(void) {
     HANDLE t[4];
     go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!a) worker(NULL);
     for (int i = 0; i < 4; i++) t[i] = CreateThread(NULL, 0, worker, (void *)(UINT_PTR)(i + 10), 0, NULL);
     SetEvent(go);
     DWORD code = 0;
@@ -72,7 +74,7 @@ static int files(void) {
 
 static int created, key;
 static HWND main_window;
-static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+static LRESULT __attribute__((noinline)) CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_CREATE) created = 1;
     if (m == WM_KEYDOWN) key = (int)wp;
     return DefWindowProcA(w, m, wp, lp);
@@ -80,6 +82,7 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
 static int window(void) {
     WNDCLASSEXA c = {0};
     c.cbSize = sizeof c; c.lpfnWndProc = proc; c.lpszClassName = "Test"; c.hInstance = GetModuleHandleA(NULL);
+    if (!a) proc(NULL, 0, 0, 0);
     RegisterClassExA(&c);
     HWND w = CreateWindowExA(0, "Test", "Test", WS_OVERLAPPEDWINDOW, 0, 0, 640, 480, NULL, NULL, c.hInstance, NULL);
     if (!w || !created) return 0;
