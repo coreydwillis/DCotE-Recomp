@@ -20,9 +20,13 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <algorithm>
+#include <cmath>
+#include <exception>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #ifndef __linux__
 #include "native/wsi/native_host.h"
@@ -69,11 +73,6 @@ uint32_t buffer_info(Wrap *w);
 uint32_t wrap(void *host, char k) {
     if (!host) return 0;
     std::lock_guard<std::mutex> l(g_mu);
-    auto it = g_wraps.find(host);
-    if (it != g_wraps.end()) {
-        // the host counted a new reference; the wrapper forwards AddRef/Release, so nothing else to do
-        return it->second->base.guest;
-    }
     if (k == 'b' || k == 'r') {   // base texture / resource: pick the interface from the resource type
         auto *r = static_cast<IDirect3DResource9 *>(host);
         switch (r->GetType()) {
@@ -86,6 +85,12 @@ uint32_t wrap(void *host, char k) {
         case D3DRTYPE_VOLUME: k = 'v'; break;
         default: k = 'T'; break;
         }
+    }
+    auto it = g_wraps.find(host);
+    if (it != g_wraps.end()) {
+        // the host counted a new reference; the wrapper forwards AddRef/Release, so nothing else to do
+        if (it->second->cls == k) return it->second->base.guest;
+        g_wraps.erase(it);   // an object of another kind at the address of one that ended with its parent
     }
     Wrap *w = new Wrap();
     w->host = static_cast<IUnknown *>(host);
@@ -373,7 +378,9 @@ constexpr int count_O(const char *s) { return *s ? (*s == 'O' ? 1 : 0) + count_O
 const ComMethod d3d9_m[] = {
     UNK,
     FWD("RegisterSoftwareDevice", "p", 3), FWD("GetAdapterCount", "", 4), SPC("GetAdapterIdentifier", 4, m_GetAdapterIdentifier),
-    FWD("GetAdapterModeCount", "uu", 6), FWD("EnumAdapterModes", "uuup", 7), FWD("GetAdapterDisplayMode", "up", 8),
+    LINUX_OWN(SPC("GetAdapterModeCount", 3, m_GetAdapterModeCount), FWD("GetAdapterModeCount", "uu", 6)),
+    LINUX_OWN(SPC("EnumAdapterModes", 5, m_EnumAdapterModes), FWD("EnumAdapterModes", "uuup", 7)),
+    LINUX_OWN(SPC("GetAdapterDisplayMode", 3, m_GetAdapterDisplayMode), FWD("GetAdapterDisplayMode", "up", 8)),
     FWD("CheckDeviceType", "uuuuu", 9), FWD("CheckDeviceFormat", "uuuuuu", 10), FWD("CheckDeviceMultiSampleType", "uuuuup", 11),
     FWD("CheckDepthStencilMatch", "uuuuu", 12), FWD("CheckDeviceFormatConversion", "uuuu", 13), FWD("GetDeviceCaps", "uup", 14),
     SPC("GetAdapterMonitor", 2, m_GetAdapterMonitor), LINUX_OWN(SPC("CreateDevice", 7, m_CreateDevice), FWD("CreateDevice", "uuWuPOd", 16)),
@@ -381,7 +388,7 @@ const ComMethod d3d9_m[] = {
 const ComMethod device_m[] = {
     UNK,
     FWD("TestCooperativeLevel", "", 3), SPC("GetAvailableTextureMem", 1, m_GetAvailableTextureMem), FWD("EvictManagedResources", "", 5),
-    FWD("GetDirect3D", "O3", 6), FWD("GetDeviceCaps", "p", 7), FWD("GetDisplayMode", "up", 8),
+    FWD("GetDirect3D", "O3", 6), FWD("GetDeviceCaps", "p", 7), LINUX_OWN(SPC("GetDisplayMode", 3, m_GetDisplayMode), FWD("GetDisplayMode", "up", 8)),
     SPC("GetCreationParameters", 2, m_GetCreationParameters), FWD("SetCursorProperties", "uuI", 10),
     FWD("SetCursorPosition", "iiu", 11), FWD("ShowCursor", "u", 12), FWD("CreateAdditionalSwapChain", "POW", 13),
     FWD("GetSwapChain", "uOW", 14), FWD("GetNumberOfSwapChains", "", 15), LINUX_OWN(SPC("Reset", 2, m_Reset), FWD("Reset", "P", 16)),
@@ -560,7 +567,13 @@ extern char rt_exe_dir[1024];
 SHIM(d3d9_Direct3DCreate9, 1) {
     PFN_Create9 create = load_backend();
     if (!create) return 0;
-    IDirect3D9 *d = create(ARG(0));
+    IDirect3D9 *d = nullptr;
+    std::string reason = "there is no graphics driver for it";
+    try { d = create(ARG(0)); } catch (const std::exception &e) { reason = e.what(); } catch (...) { }   // DXVK without Vulkan
+    if (d && !d->GetAdapterCount()) { d->Release(); d = nullptr; }
+#ifdef __linux__
+    if (!d) rt_fatal("The game needs a graphics driver with Vulkan 1.3 or newer (%s). Update the system and its graphics drivers, then try again.", reason.c_str());
+#endif
     rt_log("[d3d9] Direct3DCreate9(%u) -> %p", ARG(0), (void *)d);
     return wrap(d, '3');
 }
