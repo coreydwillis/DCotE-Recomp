@@ -3,7 +3,7 @@ name: Build
 
 on:
   push:
-    branches: [main, quick-compiler]
+    branches: [main]
     paths-ignore: ["**.md", ".github/workflows/upstream-watch.yml"]
   pull_request:
   workflow_dispatch:
