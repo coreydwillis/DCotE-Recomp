@@ -5,7 +5,7 @@
 DCoTE Recomp runs the game on macOS and Linux in the [Dark Corners of the Earth Launcher](https://github.com/coreydwillis/DCotE-Launcher). It is a fork of [Alyx-ML's native macOS version](https://github.com/Alyx-ML/Call-of-Cthulhu-Dark-Corners-of-the-Earth-MacOS-Metal), built on Recomp-Framework by NightSightProductions. They did the work that makes the game run on Apple silicon.
 
 - `main` has our changes. `upstream` is Alyx-ML's `main` with no changes.
-- Linux uses the same conversion and fixes, with SDL 3 for the window and sound and DXVK for graphics. Nobody has played the real game on Linux yet.
+- Linux uses the same conversion and fixes, with SDL 3 for the window and sound and DXVK for graphics. The game runs on Bazzite with an AMD graphics card, from the launcher and from [DCoTE Mod Studio](https://github.com/coreydwillis/DCoTE-mods).
 - It has no window of its own for settings. The launcher starts it and changes its settings.
 - Saves, settings, and logs are in `~/Library/Application Support/DCoTE Recomp` on macOS and `~/.local/share/dcote-recomp` on Linux. The Flatpak for SteamOS and Bazzite uses `~/.var/app/io.github.coreydwillis.DCoTELauncher/data/dcote-recomp`.
 - A weekly check opens an issue when Alyx-ML's project has something new.
