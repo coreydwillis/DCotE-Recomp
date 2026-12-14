@@ -21,11 +21,96 @@
 4352c0 { extern uint32_t coc_enh_player_fov(uint32_t); R_eax = coc_enh_player_fov(rds32((uint32_t)(R_esp + 0x4u))); }
 # 0x4347e9 (push ecx): the aspect ratio of a camera's perspective projection (the game: 1.3256); enhance.c gives the back buffer's
 4347e9 { extern uint32_t coc_enh_aspect(uint32_t); PUSHL(coc_enh_aspect(R_ecx)); }
-# 0x55d88e, 0x55e01d, 0x55f08d, 0x55f35d (mov edx, [eax]): Black And White, Blurred Vision, Vertigo Blur and Screen Distort
-# give their intensity ([esp+4], 0 to 1) to the camera effect; enhance.c scales it by Sanity Effects
-55d88e { extern uint32_t coc_enh_sanity(uint32_t); wrs32((uint32_t)(R_esp + 0x4u), coc_enh_sanity(rds32((uint32_t)(R_esp + 0x4u)))); } R_edx = (uint32_t)(rd32((uint32_t)(R_eax)));
+# 0x55e01d, 0x55f08d, 0x55f35d (mov edx, [eax]): Blurred Vision, Vertigo Blur and Screen Distort
+# give their intensity ([esp+4], 0 to 1) to the camera effect; enhance.c scales it by View Distortion
 55e01d { extern uint32_t coc_enh_sanity(uint32_t); wrs32((uint32_t)(R_esp + 0x4u), coc_enh_sanity(rds32((uint32_t)(R_esp + 0x4u)))); } R_edx = (uint32_t)(rd32((uint32_t)(R_eax)));
 55f08d { extern uint32_t coc_enh_sanity(uint32_t); wrs32((uint32_t)(R_esp + 0x4u), coc_enh_sanity(rds32((uint32_t)(R_esp + 0x4u)))); } R_edx = (uint32_t)(rd32((uint32_t)(R_eax)));
 55f35d { extern uint32_t coc_enh_sanity(uint32_t); wrs32((uint32_t)(R_esp + 0x4u), coc_enh_sanity(rds32((uint32_t)(R_esp + 0x4u)))); } R_edx = (uint32_t)(rd32((uint32_t)(R_eax)));
 # 0x55f58f (mov ecx, [esp+0x1c]): the intensity that Camera Motion Blur gives to its camera effect; enhance.c scales it
 55f58f { extern uint32_t coc_enh_sanity(uint32_t); R_ecx = coc_enh_sanity(rds32((uint32_t)(R_esp + 0x1cu))); }
+# fixes.c, bodies.c and gamedata.c: the fixes of the Windows version of the Dark Corners of the Earth Launcher. A call
+# I_name(c) gets the registers in *c and reads eax, ecx, edx and esp back.
+# 0x4d00f0 (cmp byte [ecx+0xc], 0): GameClock::Tick, replaced
+4d00f0 { extern void I_coc_clock_tick(CPU *); I_coc_clock_tick(c); } return;
+# 0x444cc1 (movss xmm0, [0x62c174]: what is left of a push on a loose object)
+444cc1 { extern float coc_push_fade(float); XMM x = {0}; x.f[0] = coc_push_fade(rdf((uint32_t)(R_esi + 0x544u))); C.xmm[0] = x; }
+# 0x4c4599 (call 0x4c43d0): the subtitle object (esi) took its settings
+4c4599 { extern void I_coc_subtitle_settings(CPU *, uint32_t); PUSHL(0x4c459eu); F_4c43d0(c); I_coc_subtitle_settings(c, R_esi); }
+# 0x4c42c0 (sub esp, 8): the colors of the subtitles for a step of the fade
+4c42c0 { extern void I_coc_subtitle_fade(CPU *); extern int coc_handled(void); I_coc_subtitle_fade(c); if (coc_handled()) return; } R_esp = (uint32_t)(R_esp - 0x8u);
+# 0x4d6a4b (movss xmm0, [ebx]: the strength of the camera shake)
+4d6a4b { extern float coc_shake(void); XMM x = {0}; x.f[0] = rdf((uint32_t)(R_ebx)) * coc_shake(); C.xmm[0] = x; }
+# 0x4d6d37 (mulss xmm0, [0x689b5c]): the vibration that is worked out from the shake
+4d6d37 { extern float coc_shake(void); C.xmm[0].f[0] = C.xmm[0].f[0] * (rdf(0x689b5cu) / coc_shake()); }
+# 0x4be5f0 (sub esp, 0x614: the gamma ramp of a flash)
+4be5f0 { extern void I_coc_flash(CPU *); I_coc_flash(c); } R_esp = (uint32_t)(R_esp - 0x614u);
+# 0x53e4e0 (push esi: the turn of the controls)
+53e4e0 { extern void I_coc_control_rotate(CPU *); I_coc_control_rotate(c); } PUSHL(R_esi);
+# 0x59bc05 (call 0x59b1d0: the fade after the death animation)
+59bc05 { extern void I_coc_body_animation(CPU *); PUSHL(0x59bc0au); I_coc_body_animation(c); }
+# 0x5bc86e (call 0x59b210: a fade that a script starts)
+5bc86e { extern void I_coc_body_script(CPU *); PUSHL(0x5bc873u); I_coc_body_script(c); }
+# 0x5b575b (call 0x5c99f0: a script removes a character)
+5b575b { extern void I_coc_body_deactivate(CPU *); PUSHL(0x5b5760u); I_coc_body_deactivate(c); }
+# 0x5ca12f (call 0x596610: the update of a character)
+5ca12f { extern void I_coc_body_actor(CPU *); PUSHL(0x5ca134u); I_coc_body_actor(c); }
+# 0x4b3402 (call 0x4cb3e0: the update of the fades)
+4b3402 { extern void I_coc_body_update(CPU *); PUSHL(0x4b3407u); I_coc_body_update(c); }
+# 0x58dd0c (call 0x4cb620: a new level)
+58dd0c { extern void I_coc_body_reset(CPU *); PUSHL(0x58dd11u); I_coc_body_reset(c); }
+# 0x58de6e (call 0x4cb620: a new level)
+58de6e { extern void I_coc_body_reset(CPU *); PUSHL(0x58de73u); I_coc_body_reset(c); }
+# 0x4b4c80 (push ecx: the end of a loading screen)
+4b4c80 { extern void I_coc_loading_done(CPU *); I_coc_loading_done(c); } PUSHL(R_ecx);
+# 0x4b7633 (call 0x4b6500): the loading screen is drawn (renderer, time, page, saving); no saving icon while the player reads
+4b7633 { extern int coc_loading_reading(void); if (coc_loading_reading()) wrs32((uint32_t)(R_esp + 0xcu), 0u); PUSHL(0x4b7638u); F_4b6500(c); }
+# 0x4b6575 (cmp dword [eax+0x14b0], 3; then jne 0x4b6594): hints show with every kind of loading screen
+4b6575 { extern int coc_loading_on(void); uint32_t a = rd32((uint32_t)(R_eax + 0x14b0u)), b = 3u, r; if (coc_loading_on()) a = b; r = a - b; cf = a < b; of = (((a ^ b) & (a ^ r)) >> 31) & 1; zf = r == 0; sf = (r >> 31) & 1; pr = (uint8_t)(r); }
+# 0x5b60e8 (mov eax, [eax+0x17c]) and 0x5b60f3 (call 0x59a930): a character that was removed crashed the game here
+5b60e8 R_eax = R_eax ? rd32((uint32_t)(R_eax + 0x17cu)) : 0u;
+5b60f3 if (R_ecx == 0) { R_eax = 0u; R_esp = (uint32_t)(R_esp + 0x8u); } else { PUSHL(0x5b60f8u); F_59a930(c); }
+# 0x5bbf1e (cmp byte [eax+0x41], 0): the same for a character that is missing
+5bbf1e { uint8_t a = R_eax ? rd8((uint32_t)(R_eax + 0x41u)) : (uint8_t)0u, b = (uint8_t)0x0u, r; r = (uint8_t)(a - b); cf = a < b; of = (((a ^ b) & (a ^ r)) >> 7) & 1; zf = ((r) & 0xFFu) == 0; sf = ((r) >> 7) & 1; pr = (uint8_t)(r); }
+# 0x42a5a7 (mov [edx], esi): the ammunition after a shot
+42a5a7 { extern int coc_cheat_ammo(void); if (!coc_cheat_ammo()) wr32((uint32_t)(R_edx), R_esi); }
+# 0x604de2 (mov [esp+0x14], edx): the film effects of a scene
+604de2 { extern int coc_cheat_film(void); wrs32((uint32_t)(R_esp + 0x14u), coc_cheat_film() && R_edx == 1u ? 0u : R_edx); }
+# 0x4ad496 (push 0x641478): the name of the setting that unlocks the bonus content
+4ad496 { extern uint32_t coc_bonus_key(void); PUSHL(coc_bonus_key()); }
+# 0x41f5d0 (sub esp, 0x20c: a notice of the save menu)
+41f5d0 { extern void I_coc_save_notice(CPU *); I_coc_save_notice(c); } R_esp = (uint32_t)(R_esp - 0x20cu);
+# 0x4cd870 (mov ax, [esp+4]: the right motor)
+4cd870 { extern void I_coc_rumble_right(CPU *); I_coc_rumble_right(c); } R_eax = (uint32_t)((R_eax & 0xFFFF0000u) | (rds32((uint32_t)(R_esp + 0x4u)) & 0xFFFFu));
+# 0x4cd880 (mov ax, [esp+4]: the left motor)
+4cd880 { extern void I_coc_rumble_left(CPU *); I_coc_rumble_left(c); } R_eax = (uint32_t)((R_eax & 0xFFFF0000u) | (rds32((uint32_t)(R_esp + 0x4u)) & 0xFFFFu));
+# 0x53e2c5 (call 0x616f70: the smoother of the lean)
+53e2c5 { extern void I_coc_lean(CPU *); I_coc_lean(c); } PUSHL(0x53e2cau); F_616f70(c);
+# 0x54c140 (sub esp, 0x24: the look controller, each frame)
+54c140 { extern void I_coc_look(CPU *); I_coc_look(c); } R_esp = (uint32_t)(R_esp - 0x24u);
+# 0x54c221 (fmul [0x62e750]): the game's smoothing of the mouse
+54c221 { extern int coc_modern_mouse(void); ST(0) = ST(0) * (coc_modern_mouse() ? 1.0 : (double)rdf(0x62e750u)); }
+# 0x4b5713, 0x4b5749 (up and down), 0x4b577f, 0x4b57b5 (left and right) (fmul [0x641804]): the mouse scale
+4b5713 { extern int coc_modern_mouse(void); extern float coc_look_mul(void); ST(0) = ST(0) * (double)(coc_modern_mouse() ? coc_look_mul() : rdf(0x641804u)); }
+4b5749 { extern int coc_modern_mouse(void); extern float coc_look_mul(void); ST(0) = ST(0) * (double)(coc_modern_mouse() ? coc_look_mul() : rdf(0x641804u)); }
+4b577f { extern int coc_modern_mouse(void); extern float coc_look_mul(void); ST(0) = ST(0) * (double)(coc_modern_mouse() ? coc_look_mul() : rdf(0x641804u)); }
+4b57b5 { extern int coc_modern_mouse(void); extern float coc_look_mul(void); ST(0) = ST(0) * (double)(coc_modern_mouse() ? coc_look_mul() : rdf(0x641804u)); }
+# 0x54d4f4 (movss xmm0, [eax+4]: forwards)
+54d4f4 { extern float coc_walk_y(float); XMM x = {0}; x.f[0] = coc_walk_y(rdf((uint32_t)(R_eax + 0x4u))); C.xmm[0] = x; }
+# 0x54d504 (movss xmm0, [eax+8]: backwards)
+54d504 { extern float coc_walk_y(float); XMM x = {0}; x.f[0] = coc_walk_y(rdf((uint32_t)(R_eax + 0x8u))); C.xmm[0] = x; }
+# 0x54d51b (fstp [esp+0x20]): a strafe direction
+54d51b { extern float coc_walk_x(float); wrf((uint32_t)(R_esp + 0x20u), coc_walk_x((float)ST(0))); FPOP(c); }
+# 0x54d52b (fstp [esp+0x1c]): a strafe direction
+54d52b { extern float coc_walk_x(float); wrf((uint32_t)(R_esp + 0x1cu), coc_walk_x((float)ST(0))); FPOP(c); }
+# 0x4e129a (movss xmm0, [0x68ac70]: the factor of the 16-bit positions of the interface)
+4e129a { extern float coc_ui_pack(float); XMM x = {0}; x.f[0] = coc_ui_pack(rdf(0x68ac70u)); C.xmm[0] = x; }
+# 0x4e1438 (fld [0x68ac70]): the same factor
+4e1438 { extern float coc_ui_pack(float); FPUSH(c, (double)coc_ui_pack(rdf(0x68ac70u))); }
+# 0x4e145c (fld [0x68ac70]): the same factor
+4e145c { extern float coc_ui_pack(float); FPUSH(c, (double)coc_ui_pack(rdf(0x68ac70u))); }
+# 0x51e635 (call 0x463cf0: a lamp's CORONA object gives its groups to the callback 0x51e560)
+51e635 { extern void coc_corona(uint32_t); coc_corona(R_esi); PUSHL(0x51e63au); F_463cf0(c); coc_corona(0u); }
+# 0x51e560 (mov eax, [esp+8]: the callback)
+51e560 { extern void I_coc_corona_group(CPU *); I_coc_corona_group(c); } R_eax = rds32((uint32_t)(R_esp + 0x8u));
+# 0x46de6e (call 0x45f5e0: a group of the scene is drawn)
+46de6e { extern void I_coc_scene_group(CPU *); PUSHL(0x46de73u); I_coc_scene_group(c); }

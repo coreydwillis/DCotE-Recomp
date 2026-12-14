@@ -8,7 +8,7 @@ APP_FILE  = DCoTE Recomp
 APP_DISPLAY = Call of Cthulhu: Dark Corners of the Earth
 APP_SHORT = Call of Cthulhu
 BUNDLE_ID = io.github.coreydwillis.DCoTERecomp
-GAME_SRC  = game.c enhance.c pad.c
+GAME_SRC  = game.c enhance.c settings.c fixes.c bodies.c gamedata.c lighting.c glow.c pad.c
 PATCHES   = patches.txt
 # the Direct3D 9 shaders of the game (make test-shaders)
 SHADER_DIR = ../Resources/PC/SHADERS
@@ -22,7 +22,7 @@ SDL3_PREFIX ?= /opt/homebrew
 SDL3_LIB  = $(SDL3_PREFIX)/lib/libSDL3.0.dylib
 LDLIBS    = -L$(SDL3_PREFIX)/lib -lSDL3
 POSTLINK  = install_name_tool -change "$$(otool -D $(SDL3_LIB) | tail -1)" @rpath/libSDL3.0.dylib $@ && codesign --force --sign - $@
-APP_FLAGS = --lib $(SDL3_LIB) --resource "$(SDL3_PREFIX)/opt/sdl3/LICENSE.txt=licenses/SDL3-zlib.txt" --version "$(shell cat ../VERSION)"
+APP_FLAGS = --lib $(SDL3_LIB) --resource "$(SDL3_PREFIX)/opt/sdl3/LICENSE.txt=licenses/SDL3-zlib.txt" --resource "CoCFix-MIT.txt=licenses/CoCFix-MIT.txt" --version "$(shell cat ../VERSION)"
 # the app icon: ours, so the build needs no game files
 APP_ICON = icon.png
 include $(FW)/win32/win32.mk

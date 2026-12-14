@@ -74,6 +74,20 @@ typedef struct RtEnh {
 
 extern RtEnh *rt_enh;
 
+// Options that the game project sets before the first frame and that do not change while the game runs. The defaults
+// (d3d9_metal.m) change nothing.
+typedef struct RtOptions {
+    int32_t width, height;     // a display mode that the adapter also lists (0: none)
+    int32_t windowed;          // 1: a full-screen swap chain is shown in a window
+    int32_t vsync;             // 0: the layer does not wait for the screen
+    int32_t fps;               // the frame rate of a full-screen swap chain; 0: its refresh rate
+    int32_t pillarbox;         // 1: videos (full-width pretransformed draws of a dynamic or 4:3 texture) keep 4:3
+    int32_t cursor;            // the size of small pretransformed draws (the pointer) in percent; 0: height / 720
+    int32_t xbox_brightness;   // 1: the brightness ramps of the game's slider are those of the Xbox version
+    int32_t time24;            // 1: GetTimeFormatA gives H:mm:ss for the default format
+} RtOptions;
+extern RtOptions rt_options;
+
 // The light of the contact shadows comes from the game's own projected-shadow pass: the first draw of a frame into
 // a render target of w x h pixels and D3DFORMAT fmt, with no depth buffer, whose vertex shader constants
 // creg .. creg + 3 hold the light's view-projection matrix (one row per register, clip = position * M).

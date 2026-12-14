@@ -380,7 +380,7 @@ static uint32_t sr_Open(CPU *c, ComObj *s, const ComMethod *m) {
     Reader *r = (Reader *)s;
     char wn[1024], p[1200]; w_to_utf8(gp(M(1)), wn, sizeof wn);
     r->cpu = c;
-    r->file = fopen(rt_host_path(wn, p, sizeof p), "rb");
+    r->file = fopen(rt_host_read_path(wn, p, sizeof p), "rb");
     if (!r->file) return 0x80070002u;
     return reader_open(r);
 }
