@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: A problem while you play
+    url: https://github.com/coreydwillis/DCotE-Launcher/issues/new/choose
+    about: Report problems with the game or the launcher to the launcher's repository.
+  - name: Making mods
+    url: https://github.com/coreydwillis/DCoTE-mods/issues
+    about: Report problems with DCoTE Mod Studio, dcotemod, or making mod packs.
