@@ -84,7 +84,11 @@ $(OUT)/test/guest.exe: linux/tests/guest.c
 $(OUT)/test/audio: linux/tests/audio.c linux/audio_sdl.c $(HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) linux/tests/audio.c linux/audio_sdl.c -Wl,-rpath,$(abspath $(DEPS))/lib $(LIBS) -o $@
-test: $(OUT)/run $(OUT)/test/guest.exe $(OUT)/test/audio
+$(OUT)/test/xml: linux/tests/xml.c $(GAME)/xmltext.h $(GAME)/fixes.h
+	@mkdir -p $(@D)
+	$(CC) -O1 -g -fsanitize=address,undefined -Wall -Wextra linux/tests/xml.c -o $@
+test: $(OUT)/run $(OUT)/test/guest.exe $(OUT)/test/audio $(OUT)/test/xml
+	$(OUT)/test/xml
 	$(OUT)/test/audio
 	rm -f $(OUT)/test/results.txt
 	sh linux/conversion.sh $(OUT)/run $(OUT)/test/conversion $(LLVM_RESOURCE)
