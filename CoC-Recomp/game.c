@@ -8,6 +8,7 @@
 // `app --prepare <game folder>` checks the folder and makes the game code for this Mac, and starts nothing: see prepare().
 #include "rt32.h"
 #include "convert32.h"
+#include "enhance.h"
 #include "fixes.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
