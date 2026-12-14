@@ -191,7 +191,7 @@ static uint32_t dev_GetDeviceState(CPU *c, ComObj *s, const ComMethod *m) {
         if (n >= 13) wr8(p + 12, rt_keys[1] || (pb & 1) ? 0x80 : 0);
         if (n >= 14) wr8(p + 13, rt_keys[2] || (pb & 2) ? 0x80 : 0);
         if (n >= 15) wr8(p + 14, rt_keys[4] || (pb & 4) ? 0x80 : 0);
-        if (n >= 16) wr8(p + 15, rt_keys[5] ? 0x80 : 0);
+        if (n >= 16) wr8(p + 15, rt_keys[5] || (pb & 8) ? 0x80 : 0);
     }
     return DI_OK;
 }
