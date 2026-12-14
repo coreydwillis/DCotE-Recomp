@@ -81,7 +81,11 @@ $(OUT)/test/guest.exe: linux/tests/guest.c
 	@mkdir -p $(@D)/Data && printf 'hello' > $(@D)/Data/Hello.txt
 	$(MINGW) -O1 -msse2 -fno-builtin -fno-asynchronous-unwind-tables -fno-stack-protector -falign-functions=16 -nostdlib -s \
 	    -Wl,-e,_start,--disable-dynamicbase,--disable-reloc-section,--image-base,0x400000 $< -lkernel32 -luser32 -ld3d9 -o $@
-test: $(OUT)/run $(OUT)/test/guest.exe
+$(OUT)/test/audio: linux/tests/audio.c linux/audio_sdl.c $(HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) linux/tests/audio.c linux/audio_sdl.c -Wl,-rpath,$(abspath $(DEPS))/lib $(LIBS) -o $@
+test: $(OUT)/run $(OUT)/test/guest.exe $(OUT)/test/audio
+	$(OUT)/test/audio
 	rm -f $(OUT)/test/results.txt
 	sh linux/conversion.sh $(OUT)/run $(OUT)/test/conversion $(LLVM_RESOURCE)
 	RT_HEADLESS=1 RT_MUTE=1 RT_VERBOSE=1 RT_INPUT=1:W timeout 90 $(OUT)/run $(OUT)/test/conversion $(LLVM)/bin $(OUT)/test/guest.exe; \
