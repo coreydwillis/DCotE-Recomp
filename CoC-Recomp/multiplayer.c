@@ -66,6 +66,21 @@ static void m_fail(const char *text)
     _exit(0);
 }
 /* WM_ACTIVATEAPP (active) to the game's window procedure, with the game's window (0x6C8040 +4) */
+// where the camera looks: the camera (0x540EC0, a static at 0x7AB310) turns its forward axis (0x53E030)
+static int m_view(MpVec *dir)
+{
+    CPU *c = rt_cpu();
+    CPU saved = *c;
+    uint32_t camera = guest_call(c, 0x00540EC0u, 0, NULL);
+    *c = saved;
+    uint32_t f = camera ? call_this(0x0053E030u, camera, 0, NULL) : 0;
+    if (!f) return 0;
+    dir->x = rdf(f);
+    dir->y = rdf(f + 4);
+    dir->z = rdf(f + 8);
+    return 1;
+}
+
 static void m_wake(void)
 {
     CPU *c = rt_cpu();
@@ -80,7 +95,7 @@ int coc_mp_configure(void)
     char path[1100], why[160] = "";
     MpConfig cfg;
     MpGameOps ops = { m_rd32, m_rdf, m_wrf, 0, m_create_model, m_add_character, m_activate, m_deactivate,
-                      m_move_to, m_teleport, m_start_level, m_log, m_wake, m_fail };
+                      m_move_to, m_teleport, m_start_level, m_log, m_wake, m_fail, m_view };
     snprintf(path, sizeof path, "%s/multiplayer-session.txt", rt_game_dir);
     int found = mpg_read_session(path, &cfg, why, sizeof why);
     if (!found) return 0;

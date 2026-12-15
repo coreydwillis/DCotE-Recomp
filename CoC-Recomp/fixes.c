@@ -8,6 +8,7 @@
 #include "rt32.h"
 #include "fixes.h"
 #include "look.h"
+#include "multiplayer.h"
 #include <math.h>
 #include <string.h>
 #include <time.h>
@@ -226,6 +227,12 @@ static int loading_keys(void) {
 // 0x4B4C80 (keep): the end of a loading screen. With keep set the game leaves the screen up and calls this again.
 void I_coc_loading_done(CPU *c) {
     if (!coc_cfg.loading || (uint8_t)ARG(0) || !rd32(LOAD_VISIBLE) || !rd32(LOAD_PAGES)) return;
+    if (coc_mp_active()) {                           // multiplayer: the level as soon as it is ready, no hints held
+        wr8(LOAD_STOP, 1);
+        wrf(LOAD_MIN, 0.0f);
+        rt_log("[fixes] loading screen: %.1f s, not held in multiplayer", (double)rdf(LOAD_TIME));
+        return;
+    }
     uint32_t start = now_ms();
     float from = rdf(LOAD_TIME);
     int before = 3;                                  // a key that is already down doesn't count
