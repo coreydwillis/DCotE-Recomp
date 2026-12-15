@@ -38,7 +38,7 @@ typedef int mp_socket;
 #define MP_NO_SOCKET (-1)
 #endif
 
-#define MP_VERSION 2
+#define MP_VERSION 3
 #define MP_PORT 39741
 #define MP_MAX_PLAYERS 4
 #define MP_NAME 24
@@ -50,7 +50,9 @@ typedef int mp_socket;
 #define MP_DELAY_MS 100u     /* others are shown this far in the past, between two states */
 
 enum { MP_HOST = 1, MP_JOIN = 2 };
-enum { MSG_JOIN = 1, MSG_WELCOME = 2, MSG_REFUSE = 3, MSG_STATE = 4, MSG_ROSTER = 5, MSG_LEAVE = 6 };
+/* PING is the launcher asking whether a host is there before it starts the game (with session 0, from any address);
+ * the host answers PONG with its player count and level, and is not joined by it. */
+enum { MSG_JOIN = 1, MSG_WELCOME = 2, MSG_REFUSE = 3, MSG_STATE = 4, MSG_ROSTER = 5, MSG_LEAVE = 6, MSG_PING = 7, MSG_PONG = 8 };
 enum { REFUSE_FULL = 1, REFUSE_LEVEL = 2, REFUSE_BUILD = 3, REFUSE_UNKNOWN = 4 /* not in the game (any more): join */ };
 enum { MP_RUNNING = 1, MP_CROUCHED = 2 };
 
@@ -93,6 +95,9 @@ typedef struct {
     MpPeer peers[MP_MAX_PLAYERS];
     void (*log)(const char *text);
     char error[160];
+    int send_error;           /* the last error of sendto, logged when it changes; 0 when the last send went */
+    uint32_t joins_sent, join_since, last_wait_log, last_ping_log;
+    struct sockaddr_in last_pinger;
 } MpNet;
 
 /* ---- logging --------------------------------------------------------------------------------- */
@@ -193,6 +198,8 @@ static size_t mp_body(int kind)
     case MSG_STATE: return 4 + 24 + 1;
     case MSG_ROSTER: return 1 + MP_MAX_PLAYERS * (1 + MP_NAME);
     case MSG_LEAVE: return 0;
+    case MSG_PING: return 0;
+    case MSG_PONG: return 1 + MP_LEVEL;
     }
     return (size_t)-1;
 }
@@ -223,9 +230,40 @@ static int mp_resolve(const char *name, int port, struct sockaddr_in *out)
     return 1;
 }
 
+static void mp_addr_text(const struct sockaddr_in *a, char *out, size_t size)
+{
+    uint32_t v = ntohl(a->sin_addr.s_addr);
+    snprintf(out, size, "%u.%u.%u.%u:%u", v >> 24, v >> 16 & 255, v >> 8 & 255, v & 255, ntohs(a->sin_port));
+}
+
+static void mp_say(MpNet *n, const char *format, ...);
+static int mp_players(const MpNet *n);
+
+/* A failed send is logged once, until sends go again: that is often the whole story (no route, a blocked network). */
 static void mp_send(MpNet *n, const uint8_t *data, size_t k, const struct sockaddr_in *to)
 {
-    sendto(n->fd, (const char *)data, (int)k, 0, (const struct sockaddr *)to, sizeof *to);
+    char where[32];
+#ifdef _WIN32
+    int e = sendto(n->fd, (const char *)data, (int)k, 0, (const struct sockaddr *)to, sizeof *to) < 0 ? WSAGetLastError() : 0;
+#else
+    int e = sendto(n->fd, (const char *)data, k, 0, (const struct sockaddr *)to, sizeof *to) < 0 ? errno : 0;
+#endif
+    if (e == n->send_error)
+        return;
+    mp_addr_text(to, where, sizeof where);
+    if (!e)
+        mp_say(n, "sending to %s works again", where);
+#ifdef _WIN32
+    else
+        mp_say(n, "can't send to %s: Windows socket error %d", where, e);
+#else
+    else if (e == EHOSTUNREACH || e == EPERM)
+        mp_say(n, "can't send to %s: %s. On macOS, turn on the launcher in System Settings > Privacy & Security > "
+                  "Local Network", where, strerror(e));
+    else
+        mp_say(n, "can't send to %s: %s", where, strerror(e));
+#endif
+    n->send_error = e;
 }
 
 /* Opens the socket: the host listens on its port, a joining player on any. 1 on success; error says why. */
@@ -289,7 +327,9 @@ static int mp_open(MpNet *n, const MpConfig *cfg, void (*log)(const char *))
         memcpy(n->peers[0].name, n->cfg.name, MP_NAME);
         mp_say(n, "hosting %s on UDP port %d", n->cfg.level, n->cfg.port);
     } else {
-        mp_say(n, "joining %s:%d", n->cfg.address, n->cfg.port);
+        char where[32];
+        mp_addr_text(&n->host, where, sizeof where);
+        mp_say(n, "joining %s (%s), protocol version %d", n->cfg.address, where, MP_VERSION);
     }
     return 1;
 }
@@ -483,8 +523,10 @@ static void mp_join_read(MpNet *n, MpBuf *b, int kind, int sender, uint32_t seq,
         mp_getname(b, level, sizeof level);
         if (b->bad || slot < 1 || slot >= MP_MAX_PLAYERS)
             return;
-        if (n->slot != slot)
-            mp_say(n, "the host answered: this is player %d, in %s", slot, level);
+        if (n->slot != slot) {
+            mp_say(n, "the host answered after %u join requests: this is player %d, in %s", n->joins_sent, slot, level);
+            n->joins_sent = n->join_since = 0;
+        }
         if (strcmp(level, n->cfg.level) != 0)
             mp_say(n, "the host plays %s, and this game %s", level, n->cfg.level);
         n->slot = slot;
@@ -590,8 +632,16 @@ static void mp_update(MpNet *n, const MpState *state, uint32_t now)
         if (d[4] != MP_VERSION) {
             /* The header stays the same in every version, and so does REFUSE: a host tells a player of another
              * version, and that player knows why, instead of waiting. */
-            if (n->cfg.role == MP_HOST && d[5] == MSG_JOIN)
+            if (n->cfg.role == MP_HOST && (d[5] == MSG_JOIN || d[5] == MSG_PING)) {
+                if (!mp_same_addr(&from, &n->last_pinger) || now - n->last_ping_log > 10000) {
+                    char where[32];
+                    mp_addr_text(&from, where, sizeof where);
+                    mp_say(n, "%s has protocol version %d, not %d: refused", where, d[4], MP_VERSION);
+                    n->last_pinger = from;
+                    n->last_ping_log = now;
+                }
                 mp_refuse(n, REFUSE_BUILD, &from);
+            }
             else if (n->cfg.role == MP_JOIN && d[5] == MSG_REFUSE && got == MP_HEADER + 1 && mp_same_addr(&from, &n->host) &&
                      !n->refused) {
                 n->refused = REFUSE_BUILD;
@@ -607,6 +657,25 @@ static void mp_update(MpNet *n, const MpState *state, uint32_t now)
         seq = mp_get32(&b);
         if (session != n->cfg.session || (size_t)got != MP_HEADER + mp_body(kind))
             continue;
+        if (kind == MSG_PING) {
+            if (n->cfg.role == MP_HOST) {
+                uint8_t p[MP_HEADER + 1 + MP_LEVEL];
+                MpBuf w = { p, sizeof p, 0, 0 };
+                mp_header(n, &w, MSG_PONG, 0);
+                mp_put8(&w, (uint8_t)mp_players(n));
+                mp_putname(&w, n->cfg.level, MP_LEVEL);
+                if (!w.bad)
+                    mp_send(n, p, w.at, &from);
+                if (!mp_same_addr(&from, &n->last_pinger) || now - n->last_ping_log > 10000) {
+                    char where[32];
+                    mp_addr_text(&from, where, sizeof where);
+                    mp_say(n, "a launcher at %s checked that this game hosts", where);
+                    n->last_pinger = from;
+                    n->last_ping_log = now;
+                }
+            }
+            continue;
+        }
         if (n->cfg.role == MP_HOST)
             mp_host_read(n, &b, kind, seq, &from, now);
         else
@@ -634,6 +703,14 @@ static void mp_update(MpNet *n, const MpState *state, uint32_t now)
         if (n->slot < 0 && !n->refused && now - n->last_join >= MP_JOIN_MS) {
             uint8_t j[MP_HEADER + MP_NAME + 4 + MP_LEVEL];
             MpBuf b = { j, sizeof j, 0, 0 };
+            if (!n->join_since)
+                n->join_since = n->last_wait_log = now ? now : 1;
+            else if (now - n->last_wait_log >= 5000) {
+                n->last_wait_log = now;
+                mp_say(n, "no answer from the host at %s yet: %u join requests in %u seconds", n->cfg.address,
+                       n->joins_sent, (now - n->join_since) / 1000u);
+            }
+            n->joins_sent++;
             n->last_join = now;
             mp_header(n, &b, MSG_JOIN, 0xFF);
             mp_putname(&b, n->cfg.name, MP_NAME);
