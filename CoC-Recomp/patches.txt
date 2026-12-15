@@ -63,6 +63,8 @@
 58dd0c { extern void I_coc_body_reset(CPU *); PUSHL(0x58dd11u); I_coc_body_reset(c); }
 # 0x58de6e (call 0x4cb620: a new level)
 58de6e { extern void I_coc_body_reset(CPU *); PUSHL(0x58de73u); I_coc_body_reset(c); }
+# 0x565bc0 (push esi): a static pool's size (count, lasting); in a multiplayer session a level's pools get more places
+565bc0 { extern void I_coc_pool_size(CPU *); I_coc_pool_size(c); } PUSHL(R_esi);
 # 0x4b4c80 (push ecx: the end of a loading screen)
 4b4c80 { extern void I_coc_loading_done(CPU *); I_coc_loading_done(c); } PUSHL(R_ecx);
 # 0x4b7633 (call 0x4b6500): the loading screen is drawn (renderer, time, page, saving); no saving icon while the player reads

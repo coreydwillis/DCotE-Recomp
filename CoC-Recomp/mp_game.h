@@ -6,9 +6,10 @@
  * The launcher writes a session file and starts the game as usual, with the player's settings, fixes and mods. When
  * the game has read the file:
  *   1. Once the main menu has been on the screen for a second, the game starts the session's level (mpg_frame). The
- *      menu manager's current menu (MPG_MENU_SHOWN) says when; no hook in the menu code is needed. A joining player
- *      waits there until the host has let it in; with no answer in MPG_GIVE_UP_MS, or a refusal, the game says why
- *      and closes (mpg_give_up), so nobody plays alone thinking they joined.
+ *      menu manager's current menu (MPG_MENU_SHOWN) says when; no hook in the menu code is needed. The host waits
+ *      there until another player has joined, so both start the level, its cutscenes and its scripts together. A
+ *      joining player waits there until the host has let it in; with no answer in MPG_GIVE_UP_MS, or a refusal, the
+ *      game says why and closes (mpg_give_up), so nobody plays alone thinking they joined.
  *   2. Each frame (mpg_frame), this player's position goes to the others, and theirs come back.
  *   3. Each other player is a character of the game's own, made the way a level's script makes one: CreateModel,
  *      AddCharacter and ActivateCharacter. It walks or runs to where that player is with the same call as the script
@@ -46,6 +47,7 @@
 #define MPG_ACTOR_TURN_TO 0x40u       /* the actor's facing to turn to, in radians; the AI sets it to the way it walks */
 #define MPG_ACTOR_TURN 0x44u          /* the same, on its way: the game turns the facing towards these two */
 #define MPG_ACTOR_YAW 0x48u           /* the facing in radians: the direction is (sin, cos), as 0x590DD0 makes it */
+#define MPG_FACE_STEP 0.035f         /* about 2 degrees: a smaller change of where another player looks isn't a turn */
 #define MPG_FACE_SPEED 60.0f          /* slower than this, in units a second: the character turns where its player looks */
 #define MPG_JACK_TYPE 50              /* "Jack - Mirror Image" in 01_HOUSE's art: the host is shown as Jack */
 #define MPG_JACK_VARIANT 1
@@ -69,6 +71,11 @@
 #define MPG_LEAD 0.6f                 /* seconds ahead of the player that an order aims */
 #define MPG_STUCK_MS 3000u            /* no nearer in this long, and further than MPG_STUCK: teleport */
 #define MPG_STUCK 150.0f
+#define MPG_CLOSE_STILL 60.0f         /* the player stands: nearer than this, the character stays where it is */
+#define MPG_STILL_MOVE 2.0f           /* this player moved less than this ... */
+#define MPG_STILL_MS 150u             /* ... in this long: standing, and its speed is sent as 0 */
+#define MPG_POOL_SPARE 16u            /* a level's animation pools get this many more places in a session ... */
+#define MPG_POOL_PER_PLAYER 8u        /* ... and this many for each other player's character (about 2 are used) */
 #define MPG_SESSION_AGE 600           /* a session file older than this many seconds is left */
 #define MPG_BUILD 0x43F60CACu         /* the 1.0(A) exe's link time: GOG, Steam and DCoTE Recomp, which is made from it */
 
@@ -103,6 +110,10 @@ typedef struct {
     uint32_t last_order;
     MpVec ordered;
     int ordered_run;
+    /* for the log: how much the character moved and turned while its player stood, since the last report */
+    MpVec last_here;
+    float last_facing, drift, turned;
+    int have_last;
 } MpRemote;
 
 typedef struct {
@@ -118,7 +129,10 @@ typedef struct {
     MpVec last_pos;
     uint32_t last_pos_time;
     MpVec vel;
+    MpVec still_from;           /* this player hasn't gone further than MPG_STILL_MOVE from here since moved_at */
+    uint32_t moved_at;
     float yaw, pitch;           /* where this player last looked */
+    uint32_t waiting_said;      /* the host: when it last said it waits for another player */
     uint32_t last_log;
     uint32_t last_world;                     /* when the shared world was last compared with the game */
     uint32_t kill_tried[MPG_CHAR_COUNT];     /* when a character the world says is dead was last killed here */
@@ -303,6 +317,16 @@ static void mpg_new_level(void)
     mpg.door_scan = 0;
 }
 
+/* The size the game gives a pool of animation objects for this level (the level's StaticPools: 96 HfSkeletonAnimPlayer
+ * in 01 House). Each other player's character uses some, and a busy scene of the level used up the rest: the game then
+ * wrote its error past the end of its message and crashed. In a session these pools get more places. */
+static uint32_t mpg_pool_size(uint32_t count, int lasting)
+{
+    if (!mpg.on || lasting || !count)
+        return count;
+    return count + MPG_POOL_SPARE + MPG_POOL_PER_PLAYER * (MP_MAX_PLAYERS - 1);
+}
+
 /* ---- characters ------------------------------------------------------------------------------ */
 
 static uint32_t mpg_char(int index)
@@ -433,6 +457,12 @@ static void mpg_face(uint32_t c, const MpState *s)
     if (!isfinite(have) || have > 100.0f || have < -100.0f)
         return;
     to = mp_turn(have, s->yaw, 1.0f);   /* near the facing it has, so it turns the short way */
+    {
+        /* a turn of less than MPG_FACE_STEP isn't worth a new one: the player's view moves a little all the time */
+        float aimed = mpg.ops.rdf(actor + MPG_ACTOR_TURN_TO);
+        if (isfinite(aimed) && fabsf(mp_turn(aimed, s->yaw, 1.0f) - aimed) < MPG_FACE_STEP)
+            return;
+    }
     mpg.ops.wrf(actor + MPG_ACTOR_TURN_TO, to);
     mpg.ops.wrf(actor + MPG_ACTOR_TURN, to);
 }
@@ -452,10 +482,21 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
         return;
     }
     mpg_face(c, s);
+    speed = sqrtf(s->vel.x * s->vel.x + s->vel.y * s->vel.y);
+    {
+        uint32_t actor = mpg.ops.rd32(c + MPG_CHAR_ACTOR);
+        float facing = actor && (actor = mpg.ops.rd32(actor)) != 0 ? mpg.ops.rdf(actor + MPG_ACTOR_YAW) : 0.0f;
+        if (r->have_last && speed < MP_STILL_SPEED && isfinite(facing)) {
+            r->drift += mpg_distance(here, r->last_here);
+            r->turned += fabsf(mp_turn(r->last_facing, facing, 1.0f) - r->last_facing);
+        }
+        r->last_here = here;
+        r->last_facing = isfinite(facing) ? facing : 0.0f;
+        r->have_last = 1;
+    }
     if (now - r->last_order < MPG_ORDER_MS || !mpg_placed(target))
         return;
     away = mpg_distance(here, target);
-    speed = sqrtf(s->vel.x * s->vel.x + s->vel.y * s->vel.y);
     run = (s->flags & MP_RUNNING) || speed > MPG_RUN || away > MPG_CATCH_UP;
     /* stuck: the character stays where it is while the player is away from it (a door, or no path there) */
     if (mpg_distance(here, r->still) > 40.0f || away <= MPG_STUCK) {
@@ -467,8 +508,9 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
         mpg.ops.teleport(mover, mpg.ops.point);
         r->still = target;
         r->still_at = now;
-    } else if (away > MPG_CLOSE && (mpg_distance(target, r->ordered) > MPG_REORDER_DIST || run != r->ordered_run ||
-                                    now - r->last_order >= MPG_REORDER_MS)) {
+    } else if (away > (speed < MP_STILL_SPEED ? MPG_CLOSE_STILL : MPG_CLOSE) &&
+               (mpg_distance(target, r->ordered) > MPG_REORDER_DIST || run != r->ordered_run ||
+                now - r->last_order >= MPG_REORDER_MS)) {
         /* aim ahead, so it doesn't stop between two orders: each new order starts its walk again */
         if (speed > 1) {
             target.x += s->vel.x * MPG_LEAD;
@@ -716,7 +758,13 @@ static void mpg_frame(uint32_t now)
             mpg.menu_since = now ? now : 1;
         else if (now - mpg.menu_since >= MPG_MENU_WAIT_MS) {
             char why[256];
-            if (mpg.net.cfg.role == MP_HOST || mpg.net.slot >= 0) {
+            if (mpg.net.cfg.role == MP_HOST && mp_players(&mpg.net) < 2) {
+                /* the host starts the level with the first player who joins, so their cutscenes and scripts begin together */
+                if (!mpg.waiting_said || now - mpg.waiting_said >= 30000) {
+                    mpg.waiting_said = now ? now : 1;
+                    mpg_say("waiting at the main menu for another player to join");
+                }
+            } else if (mpg.net.cfg.role == MP_HOST || mpg.net.slot >= 0) {
                 mpg_menu_ready();
             } else if (mpg.net.refused) {
                 snprintf(why, sizeof why, "the host at %s refused this player: %s", mpg.net.cfg.address,
@@ -748,6 +796,13 @@ static void mpg_frame(uint32_t now)
         }
         mpg.last_pos = mine.pos;
         mpg.last_pos_time = now;
+        /* standing: the position still changes a little from frame to frame; that isn't a speed to go on with */
+        if (!mpg.moved_at || mpg_distance(mine.pos, mpg.still_from) > MPG_STILL_MOVE) {
+            mpg.still_from = mine.pos;
+            mpg.moved_at = now ? now : 1;
+        } else if (now - mpg.moved_at >= MPG_STILL_MS) {
+            mpg.vel.x = mpg.vel.y = mpg.vel.z = 0.0f;
+        }
         mine.vel = mpg.vel;
         mine.time = now;
         {
@@ -788,9 +843,16 @@ static void mpg_frame(uint32_t now)
             if (i != mpg.net.slot && c && mpg_position(c, &at) && mp_remote(&mpg.net, i, now, &s)) {
                 uint32_t actor = mpg.ops.rd32(c + MPG_CHAR_ACTOR);
                 float facing = actor && (actor = mpg.ops.rd32(actor)) != 0 ? mpg.ops.rdf(actor + MPG_ACTOR_YAW) : 0.0f;
+                MpPeer *p = &mpg.net.peers[i];
+                MpRemote *r = &mpg.remote[i];
                 mpg_say("  player %d's character at %.0f %.0f %.0f, %.0f from where that player is; faces %.0f degrees, "
-                        "that player looks at %.0f", i, at.x, at.y, at.z, mpg_distance(at, s.pos),
-                        mp_turn(0.0f, facing, 1.0f) * 57.2958f, s.yaw * 57.2958f);
+                        "that player looks at %.0f. While that player stood it moved %.0f and turned %.0f degrees. "
+                        "Longest wait for a state %u ms, %u times past the newest", i, at.x, at.y, at.z,
+                        mpg_distance(at, s.pos), mp_turn(0.0f, facing, 1.0f) * 57.2958f, s.yaw * 57.2958f, r->drift,
+                        r->turned * 57.2958f, p->gap_max, p->ahead_count);
+                r->drift = r->turned = 0.0f;
+                p->gap_max = 0;
+                p->ahead_count = 0;
             }
         }
     }
