@@ -141,6 +141,17 @@ int coc_mp_active(void)
     return mpg.on;
 }
 
+// 0x565BC0 (count, lasting): a level sets its pools' sizes (its StaticPools). In a session they get room for the other
+// players' characters: 01 House's 96 animation players ran out in a busy scene, and the game crashed (mpg_pool_size).
+void I_coc_pool_size(CPU *c)
+{
+    uint32_t count = (uint32_t)ARG(0), size = mpg_pool_size(count, ARG(1) != 0);
+    if (size != count) {
+        wr32(c->esp + 4, size);
+        rt_log("[multiplayer] a level's animation pool: %u places, %u in this session", count, size);
+    }
+}
+
 void coc_mp_frame(void)
 {
     if (mpg.on) mpg_frame(now_ms());
