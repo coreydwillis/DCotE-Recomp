@@ -47,6 +47,18 @@ static void m_move_to(uint32_t mover, uint32_t at, int run)
     call_this(0x005BD970u, mover, 7, args);
 }
 static void m_teleport(uint32_t mover, uint32_t at) { uint32_t a[] = { at }; call_this(0x005BD5F0u, mover, 1, a); }
+
+/* Match the PlayerTeleportXb script path and keep the player's current camera rotation. */
+static int m_teleport_player(uint32_t at)
+{
+    uint32_t camera = call_this(0x00540EC0u, 0, 0, NULL);
+    uint32_t rotation = camera ? call_this(0x0045D130u, camera, 0, NULL) : 0;
+    if (!rotation)
+        return 0;
+    uint32_t args[] = { rd32(rotation), rd32(rotation + 4), rd32(rotation + 8), rd32(rotation + 12), at, 0 };
+    call_this(0x005F2AA0u, 0, 6, args);
+    return 1;
+}
 static void m_start_level(const char *level)
 {
     CPU *c = rt_cpu();
@@ -183,7 +195,7 @@ int coc_mp_configure(void)
     MpConfig cfg;
     MpGameOps ops = { m_rd32, m_rdf, m_wrf, 0, m_create_model, m_add_character, m_activate, m_deactivate,
                       m_move_to, m_teleport, m_start_level, m_log, m_wake, m_fail, m_view, m_kill, m_door,
-                      m_lock, m_inventory, m_hide_pickup, m_run_script, m_catchup_pressed, m_scene_object };
+                      m_lock, m_inventory, m_hide_pickup, m_run_script, m_catchup_pressed, m_scene_object, m_teleport_player };
     snprintf(path, sizeof path, "%s/multiplayer-session.txt", rt_game_dir);
     int found = mpg_read_session(path, &cfg, why, sizeof why);
     if (!found) return 0;
