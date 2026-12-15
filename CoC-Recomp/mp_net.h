@@ -38,7 +38,7 @@ typedef int mp_socket;
 #define MP_NO_SOCKET (-1)
 #endif
 
-#define MP_VERSION 4
+#define MP_VERSION 5
 #define MP_PORT 39741
 #define MP_MAX_PLAYERS 4
 #define MP_NAME 24
@@ -67,7 +67,7 @@ typedef struct { float x, y, z; } MpVec;
  * answered for, again until it answers, so a lost datagram is sent again and a player who joins late gets the lot.
  * A player's own changes go to the host the same way (MSG_WORLD_SET), and the host's answer gives the number that
  * holds them, so the change counts as this player's until its copy of the table has it. */
-#define MP_KEY 32                 /* the longest key, with its end */
+#define MP_KEY 48                 /* the longest key, with its end */
 #define MP_WORLD_MAX 256
 #define MP_WORLD_BATCH 8          /* facts in a datagram */
 #define MP_WORLD_RESEND_MS 200u
