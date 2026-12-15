@@ -38,7 +38,7 @@ typedef int mp_socket;
 #define MP_NO_SOCKET (-1)
 #endif
 
-#define MP_VERSION 4
+#define MP_VERSION 5
 #define MP_PORT 39741
 #define MP_MAX_PLAYERS 4
 #define MP_NAME 24
@@ -52,11 +52,40 @@ typedef int mp_socket;
 enum { MP_HOST = 1, MP_JOIN = 2 };
 /* PING is the launcher asking whether a host is there before it starts the game (with session 0, from any address);
  * the host answers PONG with its player count and level, and is not joined by it. */
-enum { MSG_JOIN = 1, MSG_WELCOME = 2, MSG_REFUSE = 3, MSG_STATE = 4, MSG_ROSTER = 5, MSG_LEAVE = 6, MSG_PING = 7, MSG_PONG = 8 };
+enum { MSG_JOIN = 1, MSG_WELCOME = 2, MSG_REFUSE = 3, MSG_STATE = 4, MSG_ROSTER = 5, MSG_LEAVE = 6, MSG_PING = 7, MSG_PONG = 8,
+       MSG_WORLD = 9, MSG_WORLD_SET = 10, MSG_WORLD_ACK = 11 };
 enum { REFUSE_FULL = 1, REFUSE_LEVEL = 2, REFUSE_BUILD = 3, REFUSE_UNKNOWN = 4 /* not in the game (any more): join */ };
 enum { MP_RUNNING = 1, MP_CROUCHED = 2 };
 
 typedef struct { float x, y, z; } MpVec;
+
+/* ---- the shared world -------------------------------------------------------------------------
+ * Things that must be the same in every game, such as who is dead or which doors are open, as a table of facts: a
+ * type, a key (a name, such as 01_HOUSE/Police2) and a value. Every fact is a state, not a change, so setting one to
+ * the value it has does nothing, and a level script that runs on every computer can't make a thing happen twice.
+ * The host keeps the table and numbers each change. Each player is sent every fact newer than the last number it
+ * answered for, again until it answers, so a lost datagram is sent again and a player who joins late gets the lot.
+ * A player's own changes go to the host the same way (MSG_WORLD_SET), and the host's answer gives the number that
+ * holds them, so the change counts as this player's until its copy of the table has it. */
+#define MP_KEY 48                 /* the longest key, with its end */
+#define MP_WORLD_MAX 256
+#define MP_WORLD_BATCH 8          /* facts in a datagram */
+#define MP_WORLD_RESEND_MS 200u
+enum { MP_W_DEAD = 1, MP_W_DOOR = 2, MP_W_INT = 3, MP_W_FLOAT = 4 };
+
+typedef struct {
+    uint8_t type;
+    char key[MP_KEY];
+    int32_t value;     /* a float's bits for MP_W_FLOAT */
+    uint32_t seq;      /* the host's number for it; in a player's own changes, that player's number */
+    uint32_t held_at;  /* a player's own change: the host's number that holds it, once the host has answered */
+} MpWorldEntry;
+
+typedef struct {
+    MpWorldEntry e[MP_WORLD_MAX];
+    int count;
+    uint32_t seq;      /* the newest number: on the host, of the table; on a player, the newest it has */
+} MpWorld;
 
 typedef struct {
     uint32_t time;   /* the sender's clock, in ms */
@@ -75,6 +104,9 @@ typedef struct {
     uint32_t at[2];           /* when they came, on this computer's clock */
     int states;
     uint32_t last_seq;
+    uint32_t world_acked;     /* the host: this player has the table up to this number */
+    uint32_t world_sent, world_sent_from;
+    uint32_t set_have;        /* the host: this player's own changes, up to this number of its own */
 } MpPeer;
 
 typedef struct {
@@ -100,6 +132,10 @@ typedef struct {
     int send_error;           /* the last error of sendto, logged when it changes; 0 when the last send went */
     uint32_t joins_sent, join_since, last_wait_log, last_ping_log;
     struct sockaddr_in last_pinger;
+    MpWorld world;            /* the host's table; a player's copy of it */
+    MpWorld mine;             /* a player: its own changes the host hasn't put in this copy yet */
+    uint32_t mine_acked, mine_sent, mine_sent_from;
+    int world_full;           /* the table was full once: logged */
 } MpNet;
 
 /* ---- logging --------------------------------------------------------------------------------- */
@@ -221,6 +257,8 @@ static size_t mp_body(int kind)
     case MSG_LEAVE: return 0;
     case MSG_PING: return 0;
     case MSG_PONG: return 1 + MP_LEVEL;
+    case MSG_WORLD: case MSG_WORLD_SET: return 4 + 4 + 1 + MP_WORLD_BATCH * (1 + 4 + MP_KEY + 4);
+    case MSG_WORLD_ACK: return 8;
     }
     return (size_t)-1;
 }
@@ -458,6 +496,188 @@ static void mp_refuse(MpNet *n, int why, const struct sockaddr_in *to)
 }
 
 /* the host: a datagram from a player */
+/* ---- the shared world: the table ------------------------------------------------------------- */
+
+static MpWorldEntry *mp_world_find(MpWorld *w, int type, const char *key)
+{
+    int i;
+    for (i = 0; i < w->count; i++)
+        if (w->e[i].type == type && !strcmp(w->e[i].key, key))
+            return &w->e[i];
+    return NULL;
+}
+
+/* puts a fact in a table with this number; NULL if the table is full */
+static MpWorldEntry *mp_world_put(MpNet *n, MpWorld *w, int type, const char *key, int32_t value, uint32_t seq)
+{
+    MpWorldEntry *e = mp_world_find(w, type, key);
+    if (!e) {
+        if (w->count >= MP_WORLD_MAX) {
+            if (!n->world_full)
+                mp_say(n, "the shared world is full (%d facts): %s isn't shared", MP_WORLD_MAX, key);
+            n->world_full = 1;
+            return NULL;
+        }
+        e = &w->e[w->count++];
+        memset(e, 0, sizeof *e);
+        e->type = (uint8_t)type;
+        snprintf(e->key, MP_KEY, "%s", key);
+    }
+    e->value = value;
+    e->seq = seq;
+    e->held_at = 0;
+    if ((int32_t)(seq - w->seq) > 0)
+        w->seq = seq;
+    return e;
+}
+
+/* What the world says about a fact: this player's own change first, then the host's table. 0 if it says nothing. */
+static int mp_world_value(MpNet *n, int type, const char *key, int32_t *value)
+{
+    MpWorldEntry *e = mp_world_find(&n->mine, type, key);
+    if (!e)
+        e = mp_world_find(&n->world, type, key);
+    if (!e)
+        return 0;
+    *value = e->value;
+    return 1;
+}
+
+/* A change in this game, to share. Nothing happens if the world says so already. */
+static void mp_world_set(MpNet *n, int type, const char *key, int32_t value)
+{
+    int32_t have;
+    if (!key[0] || strlen(key) >= MP_KEY || (mp_world_value(n, type, key, &have) && have == value))
+        return;
+    if (n->cfg.role == MP_HOST)
+        mp_world_put(n, &n->world, type, key, value, n->world.seq + 1);
+    else
+        mp_world_put(n, &n->mine, type, key, value, n->mine.seq + 1);
+}
+
+/* the facts numbered after 'from', oldest first, as many as fit: all of those up to the newest sent */
+static void mp_world_send(MpNet *n, const MpWorld *w, int kind, uint32_t from, const struct sockaddr_in *to)
+{
+    uint8_t d[MP_HEADER + 4 + 4 + 1 + MP_WORLD_BATCH * (1 + 4 + MP_KEY + 4)];
+    MpBuf b = { d, sizeof d, 0, 0 };
+    const MpWorldEntry *pick[MP_WORLD_BATCH];
+    uint32_t last = from;
+    int count = 0, i, k;
+    while (count < MP_WORLD_BATCH) {
+        const MpWorldEntry *next = NULL;
+        for (i = 0; i < w->count; i++)
+            if ((int32_t)(w->e[i].seq - last) > 0 && (!next || (int32_t)(w->e[i].seq - next->seq) < 0))
+                next = &w->e[i];
+        if (!next)
+            break;
+        pick[count++] = next;
+        last = next->seq;
+    }
+    if (!count)
+        return;
+    mp_header(n, &b, kind, n->slot < 0 ? 0 : n->slot);
+    mp_put32(&b, from);
+    mp_put32(&b, last);
+    mp_put8(&b, (uint8_t)count);
+    for (k = 0; k < MP_WORLD_BATCH; k++) {
+        static const MpWorldEntry none;
+        const MpWorldEntry *e = k < count ? pick[k] : &none;
+        mp_put8(&b, e->type);
+        mp_put32(&b, e->seq);
+        mp_putname(&b, e->key, MP_KEY);
+        mp_put32(&b, (uint32_t)e->value);
+    }
+    if (!b.bad)
+        mp_send(n, d, b.at, to);
+}
+
+static void mp_world_ack(MpNet *n, uint32_t have, uint32_t table, const struct sockaddr_in *to)
+{
+    uint8_t d[MP_HEADER + 8];
+    MpBuf b = { d, sizeof d, 0, 0 };
+    mp_header(n, &b, MSG_WORLD_ACK, n->slot < 0 ? 0 : n->slot);
+    mp_put32(&b, have);
+    mp_put32(&b, table);
+    if (!b.bad)
+        mp_send(n, d, b.at, to);
+}
+
+/* Reads a MSG_WORLD or MSG_WORLD_SET into the table 'into', taking only facts numbered after 'have' and only when none
+ * is missing before them. The host gives the facts from a player new numbers of its own. Returns the new 'have'. */
+static uint32_t mp_world_read(MpNet *n, MpBuf *b, MpWorld *into, uint32_t have, int renumber)
+{
+    uint32_t from = mp_get32(b), to = mp_get32(b);
+    int count = mp_get8(b), k;
+    MpWorldEntry got[MP_WORLD_BATCH];
+    for (k = 0; k < MP_WORLD_BATCH; k++) {
+        got[k].type = mp_get8(b);
+        got[k].seq = mp_get32(b);
+        mp_getname(b, got[k].key, MP_KEY);
+        got[k].value = (int32_t)mp_get32(b);
+    }
+    if (b->bad || count > MP_WORLD_BATCH || (int32_t)(from - have) > 0 || (int32_t)(to - have) <= 0)
+        return have;   /* a gap before it (it is sent again from 'have'), or nothing new */
+    for (k = 0; k < count; k++) {
+        int32_t old;
+        if ((int32_t)(got[k].seq - have) <= 0 || got[k].type < MP_W_DEAD || got[k].type > MP_W_FLOAT || !got[k].key[0])
+            continue;
+        if (!renumber)
+            mp_world_put(n, into, got[k].type, got[k].key, got[k].value, got[k].seq);
+        else if (!mp_world_value(n, got[k].type, got[k].key, &old) || old != got[k].value)
+            mp_world_put(n, into, got[k].type, got[k].key, got[k].value, into->seq + 1);
+    }
+    return to;
+}
+
+/* A player who is let in again starts a new copy of the table, and numbers its own changes again from 1, as the host
+ * counts them again. */
+static void mp_world_rejoin(MpNet *n)
+{
+    int i, k = 0;
+    memset(&n->world, 0, sizeof n->world);
+    for (i = 0; i < n->mine.count; i++)
+        if (!n->mine.e[i].held_at) {
+            n->mine.e[k] = n->mine.e[i];
+            n->mine.e[k].seq = (uint32_t)k + 1;
+            k++;
+        }
+    n->mine.count = k;
+    n->mine.seq = (uint32_t)k;
+    n->mine_acked = n->mine_sent_from = 0;
+    n->mine_sent = 0;
+}
+
+/* sends what each side hasn't answered for, and forgets this player's changes that the table has now */
+static void mp_world_update(MpNet *n, uint32_t now)
+{
+    int i, k;
+    if (n->cfg.role == MP_HOST) {
+        for (i = 1; i < MP_MAX_PLAYERS; i++) {
+            MpPeer *p = &n->peers[i];
+            if (!p->used || (int32_t)(n->world.seq - p->world_acked) <= 0)
+                continue;
+            if (now - p->world_sent >= MP_WORLD_RESEND_MS || p->world_acked != p->world_sent_from) {
+                mp_world_send(n, &n->world, MSG_WORLD, p->world_acked, &p->addr);
+                p->world_sent = now;
+                p->world_sent_from = p->world_acked;
+            }
+        }
+        return;
+    }
+    if (n->slot < 0)
+        return;
+    for (i = k = 0; i < n->mine.count; i++)
+        if (!n->mine.e[i].held_at || (int32_t)(n->mine.e[i].held_at - n->world.seq) > 0)
+            n->mine.e[k++] = n->mine.e[i];
+    n->mine.count = k;
+    if ((int32_t)(n->mine.seq - n->mine_acked) > 0 &&
+        (now - n->mine_sent >= MP_WORLD_RESEND_MS || n->mine_acked != n->mine_sent_from)) {
+        mp_world_send(n, &n->mine, MSG_WORLD_SET, n->mine_acked, &n->host);
+        n->mine_sent = now;
+        n->mine_sent_from = n->mine_acked;
+    }
+}
+
 static void mp_host_read(MpNet *n, MpBuf *b, int kind, uint32_t seq, const struct sockaddr_in *from, uint32_t now)
 {
     int i, slot = -1;
@@ -531,6 +751,14 @@ static void mp_host_read(MpNet *n, MpBuf *b, int kind, uint32_t seq, const struc
         for (i = 1; i < MP_MAX_PLAYERS; i++)
             if (i != slot && n->peers[i].used)
                 mp_send_state_to(n, slot, &s, &n->peers[i].addr);
+    } else if (kind == MSG_WORLD_SET && slot > 0) {
+        MpPeer *p = &n->peers[slot];
+        p->set_have = mp_world_read(n, b, &n->world, p->set_have, 1);
+        mp_world_ack(n, p->set_have, n->world.seq, from);
+    } else if (kind == MSG_WORLD_ACK && slot > 0) {
+        uint32_t have = mp_get32(b);
+        if (!b->bad && (int32_t)(have - n->peers[slot].world_acked) > 0 && (int32_t)(have - n->world.seq) <= 0)
+            n->peers[slot].world_acked = have;
     }
 }
 
@@ -551,6 +779,7 @@ static void mp_join_read(MpNet *n, MpBuf *b, int kind, int sender, uint32_t seq,
         if (n->slot != slot) {
             mp_say(n, "the host answered after %u join requests: this is player %d, in %s", n->joins_sent, slot, level);
             n->joins_sent = n->join_since = 0;
+            mp_world_rejoin(n);
         }
         if (strcmp(level, n->cfg.level) != 0)
             mp_say(n, "the host plays %s, and this game %s", level, n->cfg.level);
@@ -623,6 +852,18 @@ static void mp_join_read(MpNet *n, MpBuf *b, int kind, int sender, uint32_t seq,
         }
         n->peers[sender].heard = now;
         mp_store_state(&n->peers[sender], &s, seq, now);
+    } else if (kind == MSG_WORLD && n->slot >= 0) {
+        n->world.seq = mp_world_read(n, b, &n->world, n->world.seq, 0);
+        mp_world_ack(n, n->world.seq, 0, from);
+    } else if (kind == MSG_WORLD_ACK && n->slot >= 0) {
+        uint32_t have = mp_get32(b), table = mp_get32(b);
+        if (b->bad || (int32_t)(have - n->mine.seq) > 0)
+            return;
+        for (i = 0; i < n->mine.count; i++)
+            if ((int32_t)(n->mine.e[i].seq - have) <= 0 && !n->mine.e[i].held_at)
+                n->mine.e[i].held_at = table ? table : 1;
+        if ((int32_t)(have - n->mine_acked) > 0)
+            n->mine_acked = have;
     }
 }
 
@@ -748,6 +989,7 @@ static void mp_update(MpNet *n, const MpState *state, uint32_t now)
         }
     }
 
+    mp_world_update(n, now);
     if (state && n->slot >= 0 && now - n->last_state >= MP_STATE_MS) {
         n->last_state = now;
         if (n->cfg.role == MP_HOST) {
