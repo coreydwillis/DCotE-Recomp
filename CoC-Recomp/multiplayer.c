@@ -56,13 +56,22 @@ static void m_start_level(const char *level)
     if (game && args[0]) call_this(0x0040EA10u, game, 1, args);
 }
 static void m_log(const char *text) { rt_log("[multiplayer] %s", text); }
+/* WM_ACTIVATEAPP (active) to the game's window procedure, with the game's window (0x6C8040 +4) */
+static void m_wake(void)
+{
+    CPU *c = rt_cpu();
+    CPU saved = *c;
+    uint32_t args[] = { rd32(0x006C8044u), 0x1Cu, 1u, 0u };
+    if (args[0]) guest_call(c, 0x00406910u, 4, args);
+    *c = saved;
+}
 
 int coc_mp_configure(void)
 {
     char path[1100], why[160] = "";
     MpConfig cfg;
     MpGameOps ops = { m_rd32, m_rdf, m_wrf, 0, m_create_model, m_add_character, m_activate, m_deactivate,
-                      m_move_to, m_teleport, m_start_level, m_log };
+                      m_move_to, m_teleport, m_start_level, m_log, m_wake };
     snprintf(path, sizeof path, "%s/multiplayer-session.txt", rt_game_dir);
     int found = mpg_read_session(path, &cfg, why, sizeof why);
     if (!found) return 0;
