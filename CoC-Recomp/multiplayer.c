@@ -5,6 +5,7 @@
 #include "mp_game.h"
 
 #include <time.h>
+#include <unistd.h>
 
 #define MP_REGISTRY 0x008AAE10u
 
@@ -56,6 +57,14 @@ static void m_start_level(const char *level)
     if (game && args[0]) call_this(0x0040EA10u, game, 1, args);
 }
 static void m_log(const char *text) { rt_log("[multiplayer] %s", text); }
+
+// a joining player can't play together: the reason in an alert, then the end of the game (at the main menu: nothing is lost)
+static void m_fail(const char *text)
+{
+    rt_log("[multiplayer] %s", text);
+    rt_fatal_alert(text);
+    _exit(0);
+}
 /* WM_ACTIVATEAPP (active) to the game's window procedure, with the game's window (0x6C8040 +4) */
 static void m_wake(void)
 {
@@ -71,14 +80,16 @@ int coc_mp_configure(void)
     char path[1100], why[160] = "";
     MpConfig cfg;
     MpGameOps ops = { m_rd32, m_rdf, m_wrf, 0, m_create_model, m_add_character, m_activate, m_deactivate,
-                      m_move_to, m_teleport, m_start_level, m_log, m_wake };
+                      m_move_to, m_teleport, m_start_level, m_log, m_wake, m_fail };
     snprintf(path, sizeof path, "%s/multiplayer-session.txt", rt_game_dir);
     int found = mpg_read_session(path, &cfg, why, sizeof why);
     if (!found) return 0;
+    snprintf(path, sizeof path, "%s/multiplayer.log", rt_game_dir);
+    mpg_open_log(path);
     snprintf(path, sizeof path, "%s/multiplayer-status.txt", rt_game_dir);
     if (found < 0) {
         FILE *f = fopen(path, "w");
-        rt_log("[multiplayer] not started: %s", why);
+        mpg_say("not started: %s", why);
         if (f) { fprintf(f, "state=failed\nreason=%s\n", why); fclose(f); }
         return 0;
     }

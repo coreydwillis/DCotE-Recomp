@@ -6,7 +6,9 @@
  * The launcher writes a session file and starts the game as usual, with the player's settings, fixes and mods. When
  * the game has read the file:
  *   1. Once the main menu has been on the screen for a second, the game starts the session's level (mpg_frame). The
- *      menu manager's current menu (MPG_MENU_SHOWN) says when; no hook in the menu code is needed.
+ *      menu manager's current menu (MPG_MENU_SHOWN) says when; no hook in the menu code is needed. A joining player
+ *      waits there until the host has let it in; with no answer in MPG_GIVE_UP_MS, or a refusal, the game says why
+ *      and closes (mpg_give_up), so nobody plays alone thinking they joined.
  *   2. Each frame (mpg_frame), this player's position goes to the others, and theirs come back.
  *   3. Each other player is a character of the game's own, made the way a level's script makes one: CreateModel,
  *      AddCharacter and ActivateCharacter. It walks or runs to where that player is with the same call as the script
@@ -32,6 +34,7 @@
 #define MPG_CHAR_MOVER 0x170u         /* what TeleportToPosition and MoveToPosition work on */
 #define MPG_MENU_SHOWN 0x006C8590u    /* the menu manager (0x6C8560) +0x30: the menu on the screen, 0 for none */
 #define MPG_MENU_WAIT_MS 1000u        /* the main menu this long on the screen before the level starts */
+#define MPG_GIVE_UP_MS 30000u         /* a joining player with no answer from the host this long after the menu: give up */
 #define MPG_APP_ACTIVE 0x006C8074u    /* the game's application (0x6C8040) +0x34: it has the focus; without, it doesn't run */
 #define MPG_MODEL_COUNT 0x008AAE08u   /* models made with CreateModel in this level, at most 50 */
 #define MPG_MODEL_MAX 50u
@@ -65,6 +68,7 @@ typedef struct {
     void (*start_level)(const char *level);
     void (*log)(const char *text);
     void (*wake)(void);   /* WM_ACTIVATEAPP (active) to the game's window procedure (0x406910) */
+    void (*fail)(const char *text);   /* shows the text to the player and closes the game; NULL: multiplayer stops */
 } MpGameOps;
 
 typedef struct {
@@ -96,21 +100,43 @@ typedef struct {
     uint32_t last_seen;         /* when the player was last in a level */
     char status_path[512];      /* where the launcher reads how the session is going */
     uint32_t last_status;
+    const char *last_state;     /* the state last written, to log changes */
 } MpSession;
 
 static MpSession mpg;
+
+/* Engine/multiplayer.log (DCotE Recomp: in the game's folder): every start with a session writes a new one, whether
+ * or not the game's own log is on, so a player can send it. */
+static FILE *mpg_log_file;
+static time_t mpg_log_start;
+
+static void mpg_open_log(const char *path)
+{
+    if (mpg_log_file)
+        fclose(mpg_log_file);
+    mpg_log_file = fopen(path, "w");
+    mpg_log_start = time(NULL);
+}
+
+static void mpg_log_line(const char *text)
+{
+    if (mpg_log_file) {
+        fprintf(mpg_log_file, "[%4ld s] %s\n", (long)(time(NULL) - mpg_log_start), text);
+        fflush(mpg_log_file);
+    }
+    if (mpg.ops.log)
+        mpg.ops.log(text);
+}
 
 static void mpg_say(const char *format, ...)
 {
     char text[256];
     va_list list;
-    if (!mpg.ops.log)
-        return;
     va_start(list, format);
     vsnprintf(text, sizeof text, format, list);
     va_end(list);
     text[sizeof text - 1] = 0;
-    mpg.ops.log(text);
+    mpg_log_line(text);
 }
 
 /* ---- the session file ------------------------------------------------------------------------ */
@@ -186,7 +212,9 @@ static int mpg_begin(const MpGameOps *ops, const MpConfig *cfg)
     mpg.ops = *ops;
     for (i = 0; i < MP_MAX_PLAYERS; i++)
         mpg.remote[i].id = -1;
-    if (!mp_open(&mpg.net, cfg, ops->log)) {
+    mpg_say("multiplayer, protocol version %d: %s as %s, level %s", MP_VERSION,
+            cfg->role == MP_HOST ? "hosting" : "joining", cfg->name, cfg->level);
+    if (!mp_open(&mpg.net, cfg, mpg_log_line)) {
         mpg_say("multiplayer is off: %s", mpg.net.error);
         return 0;
     }
@@ -199,6 +227,24 @@ static void mpg_end(void)
     if (mpg.on)
         mp_close(&mpg.net);
     mpg.on = 0;
+}
+
+/* A joining player can't play together: say why, in the status file, the log and to the player, and stop. */
+static void mpg_give_up(const char *why)
+{
+    char text[512];
+    FILE *f;
+    mpg.started = 1;
+    mpg_say("giving up: %s", why);
+    if (mpg.status_path[0] && (f = fopen(mpg.status_path, "w")) != NULL) {
+        fprintf(f, "state=failed\nrole=join\nreason=%s\n", why);
+        fclose(f);
+    }
+    mpg.status_path[0] = 0;
+    mpg_end();
+    snprintf(text, sizeof text, "Multiplayer: %s.\n\nThe game closes now. Start it again from the launcher's Multiplayer page.", why);
+    if (mpg.ops.fail)
+        mpg.ops.fail(text);
 }
 
 /* The main menu is set up: go to the level instead of waiting there. */
@@ -404,6 +450,10 @@ static void mpg_write_status(uint32_t now, int in_level)
         state = "starting";
     else
         state = "playing";
+    if (state != mpg.last_state) {
+        mpg_say("now %s, %d players", state, mp_players(&mpg.net));
+        mpg.last_state = state;
+    }
     f = fopen(mpg.status_path, "w");
     if (!f)
         return;
@@ -438,8 +488,25 @@ static void mpg_frame(uint32_t now)
             mpg.menu_since = 0;
         else if (!mpg.menu_since)
             mpg.menu_since = now ? now : 1;
-        else if (now - mpg.menu_since >= MPG_MENU_WAIT_MS)
-            mpg_menu_ready();
+        else if (now - mpg.menu_since >= MPG_MENU_WAIT_MS) {
+            char why[256];
+            if (mpg.net.cfg.role == MP_HOST || mpg.net.slot >= 0) {
+                mpg_menu_ready();
+            } else if (mpg.net.refused) {
+                snprintf(why, sizeof why, "the host at %s refused this player: %s", mpg.net.cfg.address,
+                         mpg.net.refused == REFUSE_FULL ? "the game is full" :
+                         mpg.net.refused == REFUSE_BUILD ? "it has another version of the launcher or the game" :
+                         "it plays another level");
+                mpg_give_up(why);
+                return;
+            } else if (now - mpg.menu_since >= MPG_GIVE_UP_MS) {
+                snprintf(why, sizeof why, "no answer from the host at %s in %u seconds. Check that the host's game is "
+                         "running, that the address is right, and that the host's firewall lets the game use UDP port %d",
+                         mpg.net.cfg.address, MPG_GIVE_UP_MS / 1000u, mpg.net.cfg.port);
+                mpg_give_up(why);
+                return;
+            }
+        }
     }
     slot = (int)mpg.ops.rd32(MPG_PLAYER_SLOT);
     player = slot >= 0 && slot < MPG_CHAR_COUNT ? mpg_char(slot) : 0;
