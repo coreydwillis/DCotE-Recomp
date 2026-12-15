@@ -51,7 +51,7 @@ typedef int mp_socket;
 
 enum { MP_HOST = 1, MP_JOIN = 2 };
 enum { MSG_JOIN = 1, MSG_WELCOME = 2, MSG_REFUSE = 3, MSG_STATE = 4, MSG_ROSTER = 5, MSG_LEAVE = 6 };
-enum { REFUSE_FULL = 1, REFUSE_LEVEL = 2, REFUSE_BUILD = 3 };
+enum { REFUSE_FULL = 1, REFUSE_LEVEL = 2, REFUSE_BUILD = 3, REFUSE_UNKNOWN = 4 /* not in the game (any more): join */ };
 enum { MP_RUNNING = 1, MP_CROUCHED = 2 };
 
 typedef struct { float x, y, z; } MpVec;
@@ -385,6 +385,15 @@ static int mp_same_addr(const struct sockaddr_in *a, const struct sockaddr_in *b
     return a->sin_addr.s_addr == b->sin_addr.s_addr && a->sin_port == b->sin_port;
 }
 
+static void mp_refuse(MpNet *n, int why, const struct sockaddr_in *to)
+{
+    uint8_t d[MP_HEADER + 1];
+    MpBuf w = { d, sizeof d, 0, 0 };
+    mp_header(n, &w, MSG_REFUSE, 0);
+    mp_put8(&w, (uint8_t)why);
+    mp_send(n, d, w.at, to);
+}
+
 /* the host: a datagram from a player */
 static void mp_host_read(MpNet *n, MpBuf *b, int kind, uint32_t seq, const struct sockaddr_in *from, uint32_t now)
 {
@@ -403,9 +412,7 @@ static void mp_host_read(MpNet *n, MpBuf *b, int kind, uint32_t seq, const struc
         if (b->bad)
             return;
         if (build != n->cfg.build) {
-            mp_header(n, &w, MSG_REFUSE, 0);
-            mp_put8(&w, REFUSE_BUILD);
-            mp_send(n, d, w.at, from);
+            mp_refuse(n, REFUSE_BUILD, from);
             return;
         }
         if (slot < 0) {
@@ -413,9 +420,7 @@ static void mp_host_read(MpNet *n, MpBuf *b, int kind, uint32_t seq, const struc
                 if (!n->peers[i].used)
                     slot = i;
             if (slot < 0) {
-                mp_header(n, &w, MSG_REFUSE, 0);
-                mp_put8(&w, REFUSE_FULL);
-                mp_send(n, d, w.at, from);
+                mp_refuse(n, REFUSE_FULL, from);
                 mp_say(n, "%s can't join: %d players already", name, MP_MAX_PLAYERS);
                 return;
             }
@@ -438,8 +443,12 @@ static void mp_host_read(MpNet *n, MpBuf *b, int kind, uint32_t seq, const struc
         (void)level;
         return;
     }
-    if (slot < 0)
+    if (slot < 0) {
+        /* a player this host let go, after a pause longer than the time-out. The answer is smaller than what came. */
+        if (kind == MSG_STATE)
+            mp_refuse(n, REFUSE_UNKNOWN, from);
         return;
+    }
     n->peers[slot].heard = now;
     if (kind == MSG_LEAVE) {
         mp_forget(n, slot, "quit");
@@ -482,7 +491,16 @@ static void mp_join_read(MpNet *n, MpBuf *b, int kind, int sender, uint32_t seq,
         n->peers[0].used = 1;
         n->peers[0].heard = now;
     } else if (kind == MSG_REFUSE) {
-        n->refused = mp_get8(b);
+        int why = mp_get8(b);
+        if (why == REFUSE_UNKNOWN) {
+            if (n->slot >= 0) {
+                mp_say(n, "the host lost this player, joining again");
+                n->slot = -1;
+                n->last_join = now - MP_JOIN_MS;
+            }
+            return;
+        }
+        n->refused = why;
         mp_say(n, "the host refused: %s", n->refused == REFUSE_FULL ? "the game is full" :
                n->refused == REFUSE_BUILD ? "a different version of the game" : "another level");
     } else if (kind == MSG_LEAVE) {
@@ -492,7 +510,7 @@ static void mp_join_read(MpNet *n, MpBuf *b, int kind, int sender, uint32_t seq,
                 mp_forget(n, i, "the host quit");
         n->slot = -1;
     } else if (kind == MSG_ROSTER) {
-        int seen[MP_MAX_PLAYERS] = { 0 };
+        int seen[MP_MAX_PLAYERS] = { 0 }, me = 0;
         mp_get8(b);
         for (i = 0; i < MP_MAX_PLAYERS; i++) {
             int slot = mp_get8(b);
@@ -500,6 +518,8 @@ static void mp_join_read(MpNet *n, MpBuf *b, int kind, int sender, uint32_t seq,
             mp_getname(b, name, sizeof name);
             if (b->bad)
                 return;
+            if (slot == n->slot)
+                me = 1;
             if (slot >= MP_MAX_PLAYERS || slot == n->slot)
                 continue;
             seen[slot] = 1;
@@ -509,6 +529,13 @@ static void mp_join_read(MpNet *n, MpBuf *b, int kind, int sender, uint32_t seq,
             }
             memcpy(n->peers[slot].name, name, MP_NAME);
             n->peers[slot].heard = now;
+        }
+        if (!me && n->slot >= 0) {
+            /* the host let this player go, after a pause longer than the time-out: join again */
+            mp_say(n, "the host lost this player, joining again");
+            n->slot = -1;
+            n->last_join = now - MP_JOIN_MS;
+            return;
         }
         for (i = 0; i < MP_MAX_PLAYERS; i++)
             if (!seen[i] && i != n->slot && n->peers[i].used)
@@ -538,7 +565,7 @@ static void mp_update(MpNet *n, const MpState *state, uint32_t now)
     int i;
     if (n->fd == MP_NO_SOCKET)
         return;
-    for (;;) {
+    for (i = 0; i < 256; i++) {   /* at most this many a frame, so a flood can't stop the game */
         struct sockaddr_in from;
 #ifdef _WIN32
         int size = sizeof from;
@@ -549,11 +576,29 @@ static void mp_update(MpNet *n, const MpState *state, uint32_t now)
         MpBuf b = { d, 0, 0, 0 };
         int kind, sender;
         uint32_t session, seq;
-        if (got < 0)
+        if (got < 0) {
+#ifdef _WIN32
+            int e = WSAGetLastError();
+            if (e == WSAEMSGSIZE || e == WSAECONNRESET)
+                continue;   /* too long, or an answer to an earlier datagram: the next can be fine */
+#endif
             break;
+        }
         b.n = (size_t)got;
-        if (got < MP_HEADER || memcmp(d, "DCMP", 4) != 0 || d[4] != MP_VERSION)
+        if (got < MP_HEADER || memcmp(d, "DCMP", 4) != 0)
             continue;
+        if (d[4] != MP_VERSION) {
+            /* The header stays the same in every version, and so does REFUSE: a host tells a player of another
+             * version, and that player knows why, instead of waiting. */
+            if (n->cfg.role == MP_HOST && d[5] == MSG_JOIN)
+                mp_refuse(n, REFUSE_BUILD, &from);
+            else if (n->cfg.role == MP_JOIN && d[5] == MSG_REFUSE && got == MP_HEADER + 1 && mp_same_addr(&from, &n->host) &&
+                     !n->refused) {
+                n->refused = REFUSE_BUILD;
+                mp_say(n, "the host refused: a different version of the game");
+            }
+            continue;
+        }
         b.at = 5;
         kind = mp_get8(&b);
         sender = mp_get8(&b);
