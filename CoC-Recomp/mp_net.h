@@ -38,7 +38,7 @@ typedef int mp_socket;
 #define MP_NO_SOCKET (-1)
 #endif
 
-#define MP_VERSION 5
+#define MP_VERSION 6
 #define MP_PORT 39741
 #define MP_MAX_PLAYERS 4
 #define MP_NAME 24
@@ -75,7 +75,8 @@ typedef struct { float x, y, z; } MpVec;
 #define MP_WORLD_MAX 256
 #define MP_WORLD_BATCH 8          /* facts in a datagram */
 #define MP_WORLD_RESEND_MS 200u
-enum { MP_W_DEAD = 1, MP_W_DOOR = 2, MP_W_INT = 3, MP_W_FLOAT = 4 };
+enum { MP_W_DEAD = 1, MP_W_DOOR = 2, MP_W_INT = 3, MP_W_FLOAT = 4,
+       MP_W_LOCK = 5, MP_W_ITEM = 6, MP_W_SPENT = 7, MP_W_GATE = 8 };
 
 typedef struct {
     uint8_t type;
@@ -645,11 +646,18 @@ static uint32_t mp_world_read(MpNet *n, MpBuf *b, MpWorld *into, uint32_t have, 
         return have;   /* a gap before it (it is sent again from 'have'), or nothing new */
     for (k = 0; k < count; k++) {
         int32_t old;
-        if ((int32_t)(got[k].seq - have) <= 0 || got[k].type < MP_W_DEAD || got[k].type > MP_W_FLOAT || !got[k].key[0])
+        if ((int32_t)(got[k].seq - have) <= 0 || got[k].type < MP_W_DEAD || got[k].type > MP_W_GATE || !got[k].key[0])
             continue;
+        if ((got[k].type == MP_W_LOCK && got[k].value != 0 && got[k].value != 1) ||
+            ((got[k].type == MP_W_ITEM || got[k].type == MP_W_SPENT) && got[k].value != 1) ||
+            (got[k].type == MP_W_GATE && (got[k].value < 1 || got[k].value > MP_MAX_PLAYERS)))
+            continue;
+        if (renumber && got[k].type == MP_W_GATE)
+            got[k].value = renumber + 1;   /* the host knows which player's position belongs to the event */
         if (!renumber)
             mp_world_put(n, into, got[k].type, got[k].key, got[k].value, got[k].seq);
-        else if (!mp_world_value(n, got[k].type, got[k].key, &old) || old != got[k].value)
+        else if (!mp_world_value(n, got[k].type, got[k].key, &old) ||
+                 (got[k].type != MP_W_GATE && old != got[k].value))
             mp_world_put(n, into, got[k].type, got[k].key, got[k].value, into->seq + 1);
     }
     return to;
@@ -779,7 +787,7 @@ static void mp_host_read(MpNet *n, MpBuf *b, int kind, uint32_t seq, const struc
                 mp_send_state_to(n, slot, &s, &n->peers[i].addr);
     } else if (kind == MSG_WORLD_SET && slot > 0) {
         MpPeer *p = &n->peers[slot];
-        p->set_have = mp_world_read(n, b, &n->world, p->set_have, 1);
+        p->set_have = mp_world_read(n, b, &n->world, p->set_have, slot);
         mp_world_ack(n, p->set_have, n->world.seq, from);
     } else if (kind == MSG_WORLD_ACK && slot > 0) {
         uint32_t have = mp_get32(b);
