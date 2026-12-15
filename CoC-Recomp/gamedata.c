@@ -34,7 +34,6 @@ static int file_in(const char *dir, const char *rel, char *out, size_t n) {
 }
 // rel: the path in the game folder, for example "Scripts/01_house.bat"
 static int overlay(const char *rel, char *out, size_t n) {
-    if (coc_mp_active()) return coc_mp_arena_path(rel, out, n);
     if (!mods_dir[0] || strstr(rel, "..")) return 0;
     // a mod's file comes before the Czech dub's, as on Windows
     return file_in(mods_dir, rel, out, n) || (dub_dir[0] && !strncasecmp(rel, "Pc Sound/", 9) && file_in(dub_dir, rel, out, n));
@@ -286,9 +285,7 @@ void coc_fixes_init(void) {
     struct stat st;
     int r = snprintf(mods_dir, sizeof mods_dir, "%s/../mods", rt_game_dir);
     if (r <= 0 || (size_t)r >= sizeof mods_dir || stat(mods_dir, &st) || !S_ISDIR(st.st_mode)) mods_dir[0] = 0;
-    if (coc_mp_active()) {
-        rt_file_overlay = overlay;
-    } else if (mods_dir[0]) {
+    if (mods_dir[0]) {
         char imported[1300];
         rt_log("[mods] %s", mods_dir);
         if (coc_cfg.czech) {
