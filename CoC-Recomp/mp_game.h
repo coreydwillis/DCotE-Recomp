@@ -29,6 +29,10 @@
 #define MPG_CHAR_SIZE 0x1CCu
 #define MPG_CHAR_COUNT 50
 #define MPG_PLAYER_SLOT 0x008B09C8u   /* the player's place in the registry */
+#define MPG_CHAR_NAME 1u              /* the character's name, as AddCharacter gave it (BodyFade looks it up by this) */
+#define MPG_CHAR_DEATH 0x1A0u         /* its CoCCharacterDeath: byte 0 is set once it is dead (0x59B240 does nothing then) */
+#define MPG_WORLD_MS 100u             /* how often the shared world is compared with the game */
+#define MPG_KILL_RETRY_MS 5000u
 #define MPG_CHAR_ID 0x48u
 #define MPG_CHAR_BODY 0x16Cu          /* its position is at +0xC (GetPositionOfCharacter) */
 #define MPG_CHAR_MOVER 0x170u         /* what TeleportToPosition and MoveToPosition work on */
@@ -78,6 +82,7 @@ typedef struct {
     void (*wake)(void);   /* WM_ACTIVATEAPP (active) to the game's window procedure (0x406910) */
     void (*fail)(const char *text);   /* shows the text to the player and closes the game; NULL: multiplayer stops */
     int (*view)(MpVec *dir);  /* where the camera looks (0x53E030 on the camera 0x7AB310), a unit vector; 0 if unknown */
+    void (*kill)(uint32_t character);   /* as the script function Kill: CoCCharacterDeath (0x59B240) on its death state */
 } MpGameOps;
 
 typedef struct {
@@ -107,6 +112,8 @@ typedef struct {
     MpVec vel;
     float yaw, pitch;           /* where this player last looked */
     uint32_t last_log;
+    uint32_t last_world;                     /* when the shared world was last compared with the game */
+    uint32_t kill_tried[MPG_CHAR_COUNT];     /* when a character the world says is dead was last killed here */
     uint32_t last_seen;         /* when the player was last in a level */
     char status_path[512];      /* where the launcher reads how the session is going */
     uint32_t last_status;
@@ -280,6 +287,7 @@ static void mpg_new_level(void)
     }
     mpg.level_since = 0;
     mpg.level_count++;
+    memset(mpg.kill_tried, 0, sizeof mpg.kill_tried);
 }
 
 /* ---- characters ------------------------------------------------------------------------------ */
@@ -463,6 +471,64 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
     r->ordered_run = run;
 }
 
+/* ---- the shared world ------------------------------------------------------------------------ */
+
+/* a character's name, up to the first byte that can't be in one; "" for none */
+static void mpg_char_name(uint32_t c, char *out, size_t size)
+{
+    size_t i;
+    for (i = 0; i + 1 < size; i++) {
+        uint32_t v = mpg.ops.rd32(c + MPG_CHAR_NAME + (uint32_t)i) & 0xFF;
+        if (v < 33 || v > 126)
+            break;
+        out[i] = (char)v;
+    }
+    out[i] = 0;
+}
+
+/* The key of a character in the shared world: its level and its name, as every computer's level script names it. 0 for
+ * the player and the characters that stand for other players, which aren't shared. */
+static int mpg_char_key(int index, char *key, size_t size)
+{
+    uint32_t c = mpg_char(index);
+    char name[MP_KEY];
+    if (index == (int)mpg.ops.rd32(MPG_PLAYER_SLOT) || !(mpg.ops.rd32(c) & 0xFF))
+        return 0;
+    mpg_char_name(c, name, sizeof name);
+    if (!name[0] || !strcmp(name, "Player") || !strncmp(name, "MpPlayer", 8))
+        return 0;
+    return snprintf(key, size, "%s/%s", mpg.net.cfg.level, name) < (int)size;
+}
+
+/* Compares the game with the shared world: what happened here goes to the others, and what happened there is made to
+ * happen here. Deaths so far: a character that died here is dead in the world, and one the world says is dead is
+ * killed here (a death can't be undone, so the world's "alive" is never made true here). */
+static void mpg_world(uint32_t now)
+{
+    int i;
+    if (now - mpg.last_world < MPG_WORLD_MS)
+        return;
+    mpg.last_world = now;
+    for (i = 0; i < MPG_CHAR_COUNT; i++) {
+        char key[MP_KEY];
+        uint32_t c = mpg_char(i), death;
+        int32_t dead;
+        if (!mpg_char_key(i, key, sizeof key) || !(death = mpg.ops.rd32(c + MPG_CHAR_DEATH)))
+            continue;
+        if (mpg.ops.rd32(death) & 0xFF) {
+            if (!mp_world_value(&mpg.net, MP_W_DEAD, key, &dead) || dead != 1) {
+                mpg_say("%s died here: shared", key);
+                mp_world_set(&mpg.net, MP_W_DEAD, key, 1);
+            }
+        } else if (mpg.ops.kill && mp_world_value(&mpg.net, MP_W_DEAD, key, &dead) && dead == 1 &&
+                   (!mpg.kill_tried[i] || now - mpg.kill_tried[i] >= MPG_KILL_RETRY_MS)) {
+            mpg.kill_tried[i] = now ? now : 1;
+            mpg_say("%s died in another player's game: killed here", key);
+            mpg.ops.kill(c);
+        }
+    }
+}
+
 /* ---- the status file ------------------------------------------------------------------------ */
 
 /* Written about once a second, for the launcher to show: state=starting, waiting (for the host), playing, refused or
@@ -580,6 +646,8 @@ static void mpg_frame(uint32_t now)
         mpg_new_level();
     }
     mp_update(&mpg.net, state, now);
+    if (state)
+        mpg_world(now);
     mpg_write_status(now, state != NULL);
     if (state && now - mpg.last_log >= 5000) {
         mpg.last_log = now;

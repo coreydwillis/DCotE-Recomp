@@ -81,6 +81,14 @@ static int m_view(MpVec *dir)
     return 1;
 }
 
+// as the script function Kill (0x5B8620): CoCCharacterDeath on the character's death state
+static void m_kill(uint32_t character)
+{
+    uint32_t death = m_rd32(character + MPG_CHAR_DEATH);
+    uint32_t args[] = { character };
+    if (death) call_this(0x0059B240u, death, 1, args);
+}
+
 static void m_wake(void)
 {
     CPU *c = rt_cpu();
@@ -95,7 +103,7 @@ int coc_mp_configure(void)
     char path[1100], why[160] = "";
     MpConfig cfg;
     MpGameOps ops = { m_rd32, m_rdf, m_wrf, 0, m_create_model, m_add_character, m_activate, m_deactivate,
-                      m_move_to, m_teleport, m_start_level, m_log, m_wake, m_fail, m_view };
+                      m_move_to, m_teleport, m_start_level, m_log, m_wake, m_fail, m_view, m_kill };
     snprintf(path, sizeof path, "%s/multiplayer-session.txt", rt_game_dir);
     int found = mpg_read_session(path, &cfg, why, sizeof why);
     if (!found) return 0;
