@@ -47,7 +47,11 @@ typedef int mp_socket;
 #define MP_STATE_MS 50u      /* 20 states a second */
 #define MP_ROSTER_MS 1000u
 #define MP_JOIN_MS 500u      /* a joining player asks again until the host answers */
-#define MP_DELAY_MS 100u     /* others are shown this far in the past, between two states */
+#define MP_DELAY_MS 100u     /* others are shown this far behind their newest state, between two states */
+#define MP_HISTORY 16        /* states kept of each other player */
+#define MP_AHEAD_MS 200u     /* past the newest state, a moving player goes on in its direction this long at most */
+#define MP_STILL_SPEED 5.0f  /* slower than this, in units a second: standing, and not moved on past its newest state */
+#define MP_LAG_MS 2000u      /* the other computer's clock is measured again from the datagrams of this long */
 
 enum { MP_HOST = 1, MP_JOIN = 2 };
 /* PING is the launcher asking whether a host is there before it starts the game (with session 0, from any address);
@@ -100,9 +104,15 @@ typedef struct {
     char name[MP_NAME];
     uint32_t heard;           /* when the last datagram came */
     struct sockaddr_in addr;  /* the host: where this player is */
-    MpState s[2];             /* the newest two states, s[1] the newest */
-    uint32_t at[2];           /* when they came, on this computer's clock */
+    MpState s[MP_HISTORY];    /* the newest states, oldest first: s[states - 1] the newest */
     int states;
+    /* this computer's clock minus the sender's, as the fastest datagram of the last two windows of MP_LAG_MS shows it:
+     * with it, a state is shown at its own time, however unevenly the network brings them */
+    int32_t lag, lag_now, lag_before;
+    uint32_t lag_from;
+    uint32_t came;            /* when the newest state came, on this computer's clock */
+    uint32_t gap_max;         /* for the log: the longest wait between two states since the last report */
+    uint32_t ahead_count;     /* for the log: how often the newest state was too old to show between two */
     uint32_t last_seq;
     uint32_t world_acked;     /* the host: this player has the table up to this number */
     uint32_t world_sent, world_sent_from;
@@ -434,16 +444,32 @@ static void mp_forget(MpNet *n, int slot, const char *why)
 
 static void mp_store_state(MpPeer *p, const MpState *s, uint32_t seq, uint32_t now)
 {
+    int32_t lag = (int32_t)(now - s->time);
     /* an older datagram that came late is dropped. The sequence number can wrap around. */
-    if (p->states && (int32_t)(seq - p->last_seq) <= 0)
+    if (p->states && ((int32_t)(seq - p->last_seq) <= 0 || (int32_t)(s->time - p->s[p->states - 1].time) <= 0))
         return;
     p->last_seq = seq;
-    p->s[0] = p->s[1];
-    p->at[0] = p->at[1];
-    p->s[1] = *s;
-    p->at[1] = now;
-    if (p->states < 2)
-        p->states++;
+    if (!p->states) {
+        p->lag_now = p->lag_before = lag;
+        p->lag_from = now;
+    } else {
+        if (now - p->came > p->gap_max)
+            p->gap_max = now - p->came;
+        if (now - p->lag_from >= MP_LAG_MS) {
+            p->lag_before = p->lag_now;
+            p->lag_now = lag;
+            p->lag_from = now;
+        } else if (lag < p->lag_now) {
+            p->lag_now = lag;
+        }
+    }
+    p->lag = p->lag_now < p->lag_before ? p->lag_now : p->lag_before;
+    p->came = now;
+    if (p->states == MP_HISTORY) {
+        memmove(p->s, p->s + 1, sizeof p->s[0] * (MP_HISTORY - 1));
+        p->states--;
+    }
+    p->s[p->states++] = *s;
 }
 
 static void mp_send_state_to(MpNet *n, int slot, const MpState *s, const struct sockaddr_in *to)
@@ -1011,40 +1037,55 @@ static int mp_players(const MpNet *n)
     return n->slot < 0 ? 0 : count;
 }
 
-/* Where another player is now, as far as is known: MP_DELAY_MS in the past, between the two newest states, so the
- * movement is smooth. Past the newest state it goes on in the same direction for up to a quarter of a second.
+/* Where another player is now, as far as is known: MP_DELAY_MS behind, on that player's own clock, between the two
+ * states around that time, so the movement is smooth however unevenly the datagrams come. Past the newest state a moving
+ * player goes on in the same direction for up to MP_AHEAD_MS; one standing stays where it is.
  * 0 if that player isn't here or has sent nothing. */
-static int mp_remote(const MpNet *n, int slot, uint32_t now, MpState *out)
+static int mp_remote(MpNet *n, int slot, uint32_t now, MpState *out)
 {
-    const MpPeer *p;
-    float t, span, ahead;
+    MpPeer *p;
+    const MpState *newest, *a, *b;
+    uint32_t t;
+    int i;
     if (slot < 0 || slot >= MP_MAX_PLAYERS || slot == n->slot)
         return 0;
     p = &n->peers[slot];
     if (!p->used || !p->states)
         return 0;
-    *out = p->s[1];
-    if (p->states < 2)
-        return 1;
-    /* the sender's clock tells the time between the two states; the delay is counted from when the newest came */
-    span = (float)(uint32_t)(p->s[1].time - p->s[0].time);
-    t = (float)(uint32_t)(now - p->at[1]) - (float)MP_DELAY_MS + span;
-    if (span > 0 && span < 1000 && t < span) {
-        float k = t < 0 ? 0 : t / span;
-        out->pos.x = p->s[0].pos.x + (p->s[1].pos.x - p->s[0].pos.x) * k;
-        out->pos.y = p->s[0].pos.y + (p->s[1].pos.y - p->s[0].pos.y) * k;
-        out->pos.z = p->s[0].pos.z + (p->s[1].pos.z - p->s[0].pos.z) * k;
-        out->yaw = mp_turn(p->s[0].yaw, p->s[1].yaw, k);
-        out->pitch = p->s[0].pitch + (p->s[1].pitch - p->s[0].pitch) * k;
+    newest = &p->s[p->states - 1];
+    *out = *newest;
+    /* the time to show, on the sender's clock */
+    t = now - (uint32_t)p->lag - MP_DELAY_MS;
+    if ((int32_t)(t - newest->time) >= 0) {
+        uint32_t ms = t - newest->time;
+        float ahead = (float)(ms < MP_AHEAD_MS ? ms : MP_AHEAD_MS) / 1000.0f;
+        if (ms > 0)
+            p->ahead_count++;
+        if (sqrtf(newest->vel.x * newest->vel.x + newest->vel.y * newest->vel.y + newest->vel.z * newest->vel.z) >= MP_STILL_SPEED) {
+            out->pos.x += newest->vel.x * ahead;
+            out->pos.y += newest->vel.y * ahead;
+            out->pos.z += newest->vel.z * ahead;
+        }
         return 1;
     }
-    ahead = (t - span) / 1000.0f;
-    if (ahead > 0.25f)
-        ahead = 0.25f;
-    if (ahead > 0) {
-        out->pos.x += p->s[1].vel.x * ahead;
-        out->pos.y += p->s[1].vel.y * ahead;
-        out->pos.z += p->s[1].vel.z * ahead;
+    if ((int32_t)(t - p->s[0].time) <= 0) {
+        *out = p->s[0];
+        return 1;
+    }
+    for (i = p->states - 2; i > 0 && (int32_t)(t - p->s[i].time) < 0; i--)
+        ;
+    a = &p->s[i];
+    b = &p->s[i + 1];
+    {
+        float k = (float)(t - a->time) / (float)(b->time - a->time);
+        out->time = t;
+        out->pos.x = a->pos.x + (b->pos.x - a->pos.x) * k;
+        out->pos.y = a->pos.y + (b->pos.y - a->pos.y) * k;
+        out->pos.z = a->pos.z + (b->pos.z - a->pos.z) * k;
+        out->vel = b->vel;
+        out->flags = b->flags;
+        out->yaw = mp_turn(a->yaw, b->yaw, k);
+        out->pitch = a->pitch + (b->pitch - a->pitch) * k;
     }
     return 1;
 }
