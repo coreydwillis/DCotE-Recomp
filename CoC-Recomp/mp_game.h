@@ -5,7 +5,8 @@
  *
  * The launcher writes a session file and starts the game as usual, with the player's settings, fixes and mods. When
  * the game has read the file:
- *   1. After the main menu is set up, the game goes straight into the session's level (mpg_menu_ready).
+ *   1. Once the main menu has been on the screen for a second, the game starts the session's level (mpg_frame). The
+ *      menu manager's current menu (MPG_MENU_SHOWN) says when; no hook in the menu code is needed.
  *   2. Each frame (mpg_frame), this player's position goes to the others, and theirs come back.
  *   3. Each other player is a character of the game's own, made the way a level's script makes one: CreateModel,
  *      AddCharacter and ActivateCharacter. It walks or runs to where that player is with the same call as the script
@@ -29,6 +30,8 @@
 #define MPG_CHAR_ID 0x48u
 #define MPG_CHAR_BODY 0x16Cu          /* its position is at +0xC (GetPositionOfCharacter) */
 #define MPG_CHAR_MOVER 0x170u         /* what TeleportToPosition and MoveToPosition work on */
+#define MPG_MENU_SHOWN 0x006C8590u    /* the menu manager (0x6C8560) +0x30: the menu on the screen, 0 for none */
+#define MPG_MENU_WAIT_MS 1000u        /* the main menu this long on the screen before the level starts */
 #define MPG_MODEL_COUNT 0x008AAE08u   /* models made with CreateModel in this level, at most 50 */
 #define MPG_MODEL_MAX 50u
 
@@ -75,6 +78,7 @@ typedef struct {
     MpGameOps ops;
     MpNet net;
     int started;
+    uint32_t menu_since;        /* when a menu was first seen on the screen; 0 not yet */
     uint32_t level_since;       /* when the player was first seen in this level; 0 not yet */
     int level_count;            /* new levels so far, for unique model names */
     MpRemote remote[MP_MAX_PLAYERS];
@@ -410,6 +414,14 @@ static void mpg_frame(uint32_t now)
     int i, slot;
     if (!mpg.on)
         return;
+    if (!mpg.started) {
+        if (!mpg.ops.rd32(MPG_MENU_SHOWN))
+            mpg.menu_since = 0;
+        else if (!mpg.menu_since)
+            mpg.menu_since = now ? now : 1;
+        else if (now - mpg.menu_since >= MPG_MENU_WAIT_MS)
+            mpg_menu_ready();
+    }
     slot = (int)mpg.ops.rd32(MPG_PLAYER_SLOT);
     player = slot >= 0 && slot < MPG_CHAR_COUNT ? mpg_char(slot) : 0;
     memset(&mine, 0, sizeof mine);

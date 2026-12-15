@@ -9,7 +9,6 @@
 #define MP_REGISTRY 0x008AAE10u
 
 static uint32_t point;
-static int requested;
 
 static uint32_t now_ms(void) { return (uint32_t)(rt_clock_ns() / 1000000u); }
 static uint32_t m_rd32(uint32_t at) { return at ? rd32(at) : 0; }
@@ -53,8 +52,8 @@ static void m_start_level(const char *level)
     CPU saved = *c;
     uint32_t game = guest_call(c, 0x0040FED0u, 0, NULL);
     *c = saved;
-    uint32_t args[] = { gstrdup(level), 0 };
-    if (game && args[0]) call_this(0x0040EB30u, game, 2, args);
+    uint32_t args[] = { gstrdup(level) };   // as the game's level select (menu action 2): start the level by name
+    if (game && args[0]) call_this(0x0040EA10u, game, 1, args);
 }
 static void m_log(const char *text) { rt_log("[multiplayer] %s", text); }
 
@@ -89,15 +88,6 @@ int coc_mp_configure(void)
 int coc_mp_active(void)
 {
     return mpg.on;
-}
-
-/* patches.txt, 0x586f71: the main menu is set up */
-void coc_mp_start(CPU *c)
-{
-    (void)c;
-    if (!mpg.on || requested) return;
-    requested = 1;
-    mpg_menu_ready();
 }
 
 void coc_mp_frame(void)
