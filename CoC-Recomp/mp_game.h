@@ -1,0 +1,439 @@
+/* DCoTE multiplayer: what happens in the game, the same on every system.
+ *
+ * The same file is in DCotE-Launcher (src/multiplayer, for the Windows game hook) and in DCotE-Recomp (CoC-Recomp, for
+ * macOS and Linux). tests/shared_sources_test.ps1 checks that the two copies match. Change both together.
+ *
+ * The launcher writes a session file and starts the game as usual, with the player's settings, fixes and mods. When
+ * the game has read the file:
+ *   1. After the main menu is set up, the game goes straight into the session's level (mpg_menu_ready).
+ *   2. Each frame (mpg_frame), this player's position goes to the others, and theirs come back.
+ *   3. Each other player is a character of the game's own, made the way a level's script makes one: CreateModel,
+ *      AddCharacter and ActivateCharacter. It walks or runs to where that player is with the same call as the script
+ *      function MoveToPositionWithoutSuspend, so the game animates it. Far away, it is teleported.
+ *   4. A new level clears the characters (mpg_new_level); they are made again once the player is in the level.
+ *
+ * The runtime gives the game's functions and memory through MpGameOps. Addresses are of the GOG 1.0(A) exe, also
+ * after Steam has unlocked its copy. */
+#ifndef DCOTE_MP_GAME_H
+#define DCOTE_MP_GAME_H
+
+#include "mp_net.h"
+#include <stdlib.h>
+#include <time.h>
+
+/* the game's character registry: 50 characters of 0x1CC bytes. +0 is 1 while in use, +0x48 the character's id */
+#define MPG_CHARS 0x008AAE58u
+#define MPG_CHAR_SIZE 0x1CCu
+#define MPG_CHAR_COUNT 50
+#define MPG_PLAYER_SLOT 0x008B09C8u   /* the player's place in the registry */
+#define MPG_CHAR_ID 0x48u
+#define MPG_CHAR_BODY 0x16Cu          /* its position is at +0xC (GetPositionOfCharacter) */
+#define MPG_CHAR_MOVER 0x170u         /* what TeleportToPosition and MoveToPosition work on */
+
+#define MPG_SPAWN_MS 1500u            /* in the level this long before the others appear */
+#define MPG_ORDER_MS 100u             /* a new walking order at most this often */
+#define MPG_CLOSE 30.0f               /* nearer than this: no new order */
+#define MPG_FAR 600.0f                /* further than this: teleport */
+#define MPG_RUN 260.0f                /* faster than this, in units a second: run */
+#define MPG_SESSION_AGE 600           /* a session file older than this many seconds is left */
+#define MPG_BUILD 0x43F60CACu         /* the 1.0(A) exe's link time: GOG, Steam and DCoTE Recomp, which is made from it */
+
+typedef struct {
+    uint32_t (*rd32)(uint32_t at);
+    float (*rdf)(uint32_t at);
+    void (*wrf)(uint32_t at, float value);
+    uint32_t point;   /* 12 bytes of game memory for a position */
+    void (*create_model)(const char *name, int type, int variant);
+    int32_t (*add_character)(const char *name, const char *script, const char *model);   /* the id, or -1 */
+    void (*activate)(int32_t id);
+    void (*deactivate)(int32_t id);
+    void (*move_to)(uint32_t mover, uint32_t point, int run);
+    void (*teleport)(uint32_t mover, uint32_t point);
+    void (*start_level)(const char *level);
+    void (*log)(const char *text);
+} MpGameOps;
+
+typedef struct {
+    int32_t id;         /* -1: none */
+    int model_made;
+    uint32_t retry;     /* no new character before this time */
+    uint32_t last_order;
+    MpVec ordered;
+    int ordered_run;
+} MpRemote;
+
+typedef struct {
+    int on;
+    MpGameOps ops;
+    MpNet net;
+    int started;
+    uint32_t level_since;       /* when the player was first seen in this level; 0 not yet */
+    int level_count;            /* new levels so far, for unique model names */
+    MpRemote remote[MP_MAX_PLAYERS];
+    MpVec last_pos;
+    uint32_t last_pos_time;
+    MpVec vel;
+    uint32_t last_log;
+    uint32_t last_seen;         /* when the player was last in a level */
+    char status_path[512];      /* where the launcher reads how the session is going */
+    uint32_t last_status;
+} MpSession;
+
+static MpSession mpg;
+
+static void mpg_say(const char *format, ...)
+{
+    char text[256];
+    va_list list;
+    if (!mpg.ops.log)
+        return;
+    va_start(list, format);
+    vsnprintf(text, sizeof text, format, list);
+    va_end(list);
+    text[sizeof text - 1] = 0;
+    mpg.ops.log(text);
+}
+
+/* ---- the session file ------------------------------------------------------------------------ */
+
+/* The launcher writes it just before it starts the game, as lines of key=value:
+ *   role=host or join, address=<the host's address, to join>, port=39741, name=<player name>, level=01_HOUSE,
+ *   created=<seconds since 1970>
+ * It is deleted here, so the next start is a normal game again. 1 with cfg filled, 0 for no session, -1 for a file
+ * that can't be used (why). */
+static int mpg_read_session(const char *path, MpConfig *cfg, char *why, size_t why_size)
+{
+    FILE *f = fopen(path, "rb");
+    char line[256];
+    long long created = 0;
+    time_t now = time(NULL);
+    int i;
+    if (!f)
+        return 0;
+    memset(cfg, 0, sizeof *cfg);
+    cfg->port = MP_PORT;
+    cfg->build = MPG_BUILD;
+    snprintf(cfg->level, sizeof cfg->level, "01_HOUSE");
+    snprintf(cfg->name, sizeof cfg->name, "Player");
+    while (fgets(line, sizeof line, f)) {
+        char *eq = strchr(line, '='), *v, *end;
+        if (!eq)
+            continue;
+        *eq = 0;
+        v = eq + 1;
+        end = v + strlen(v);
+        while (end > v && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' '))
+            *--end = 0;
+        if (!strcmp(line, "role"))
+            cfg->role = !strcmp(v, "host") ? MP_HOST : !strcmp(v, "join") ? MP_JOIN : 0;
+        else if (!strcmp(line, "address"))
+            snprintf(cfg->address, sizeof cfg->address, "%s", v);
+        else if (!strcmp(line, "port"))
+            cfg->port = atoi(v);
+        else if (!strcmp(line, "name") && *v)
+            snprintf(cfg->name, sizeof cfg->name, "%s", v);
+        else if (!strcmp(line, "level") && *v)
+            snprintf(cfg->level, sizeof cfg->level, "%s", v);
+        else if (!strcmp(line, "created"))
+            created = atoll(v);
+    }
+    fclose(f);
+    remove(path);
+    for (i = 0; cfg->level[i]; i++)
+        if (!((cfg->level[i] >= 'A' && cfg->level[i] <= 'Z') || (cfg->level[i] >= '0' && cfg->level[i] <= '9') || cfg->level[i] == '_'))
+            cfg->level[0] = 0;
+    if (created < (long long)now - MPG_SESSION_AGE || created > (long long)now + 60)
+        snprintf(why, why_size, "the session file is from an earlier start");
+    else if (!cfg->role)
+        snprintf(why, why_size, "the session file has no role");
+    else if (cfg->role == MP_JOIN && !cfg->address[0])
+        snprintf(why, why_size, "the session file has no address to join");
+    else if (cfg->port < 1024 || cfg->port > 65535)
+        snprintf(why, why_size, "the session file has a port outside 1024 to 65535");
+    else if (!cfg->level[0])
+        snprintf(why, why_size, "the session file has a level name with other characters than A to Z, 0 to 9 and _");
+    else
+        return 1;
+    return -1;
+}
+
+/* ---- start ----------------------------------------------------------------------------------- */
+
+/* With a session: opens the network. 1 when multiplayer is on. */
+static int mpg_begin(const MpGameOps *ops, const MpConfig *cfg)
+{
+    int i;
+    memset(&mpg, 0, sizeof mpg);
+    mpg.ops = *ops;
+    for (i = 0; i < MP_MAX_PLAYERS; i++)
+        mpg.remote[i].id = -1;
+    if (!mp_open(&mpg.net, cfg, ops->log)) {
+        mpg_say("multiplayer is off: %s", mpg.net.error);
+        return 0;
+    }
+    mpg.on = 1;
+    return 1;
+}
+
+static void mpg_end(void)
+{
+    if (mpg.on)
+        mp_close(&mpg.net);
+    mpg.on = 0;
+}
+
+/* The main menu is set up: go to the level instead of waiting there. */
+static void mpg_menu_ready(void)
+{
+    if (!mpg.on || mpg.started)
+        return;
+    mpg.started = 1;
+    mpg_say("starting %s", mpg.net.cfg.level);
+    mpg.ops.start_level(mpg.net.cfg.level);
+}
+
+/* A new level: the game has removed every character. */
+static void mpg_new_level(void)
+{
+    int i;
+    if (!mpg.on)
+        return;
+    for (i = 0; i < MP_MAX_PLAYERS; i++) {
+        mpg.remote[i].id = -1;
+        mpg.remote[i].model_made = 0;
+        mpg.remote[i].retry = 0;
+    }
+    mpg.level_since = 0;
+    mpg.level_count++;
+}
+
+/* ---- characters ------------------------------------------------------------------------------ */
+
+static uint32_t mpg_char(int index)
+{
+    return MPG_CHARS + (uint32_t)index * MPG_CHAR_SIZE;
+}
+
+/* the character with this id, or 0 */
+static uint32_t mpg_find(int32_t id)
+{
+    int i;
+    if (id < 0)
+        return 0;
+    for (i = 0; i < MPG_CHAR_COUNT; i++) {
+        uint32_t c = mpg_char(i);
+        if ((mpg.ops.rd32(c) & 0xFF) && (int32_t)mpg.ops.rd32(c + MPG_CHAR_ID) == id)
+            return c;
+    }
+    return 0;
+}
+
+static int mpg_position(uint32_t character, MpVec *out)
+{
+    uint32_t body = character ? mpg.ops.rd32(character + MPG_CHAR_BODY) : 0;
+    if (!body)
+        return 0;
+    out->x = mpg.ops.rdf(body + 0xC);
+    out->y = mpg.ops.rdf(body + 0x10);
+    out->z = mpg.ops.rdf(body + 0x14);
+    return isfinite(out->x) && isfinite(out->y) && isfinite(out->z);
+}
+
+static void mpg_point(MpVec v)
+{
+    mpg.ops.wrf(mpg.ops.point, v.x);
+    mpg.ops.wrf(mpg.ops.point + 4, v.y);
+    mpg.ops.wrf(mpg.ops.point + 8, v.z);
+}
+
+static float mpg_distance(MpVec a, MpVec b)
+{
+    float x = a.x - b.x, y = a.y - b.y, z = a.z - b.z;
+    return sqrtf(x * x + y * y + z * z);
+}
+
+/* The startup script of a character that stands for another player: the level's own stats-only script, so nothing
+ * else of the level's story runs on it. */
+static const char *mpg_startup_script(const char *level)
+{
+    if (!strcmp(level, "01_HOUSE"))
+        return "scripts\\01_HOUSE\\Stage1Hybrids.hfs";
+    return NULL;
+}
+
+static void mpg_spawn(int slot, MpVec at, uint32_t now)
+{
+    MpRemote *r = &mpg.remote[slot];
+    char model[32], name[32];
+    const char *script = mpg_startup_script(mpg.net.cfg.level);
+    uint32_t c;
+    r->retry = now + 3000;
+    if (!script) {
+        if (!r->model_made)
+            mpg_say("player %d can't be shown: %s has no character for other players yet", slot, mpg.net.cfg.level);
+        r->model_made = 1;
+        return;
+    }
+    /* a model name per level and player: the game adds a model for every CreateModel */
+    snprintf(model, sizeof model, "MpModel%d_%d", slot, mpg.level_count);
+    snprintf(name, sizeof name, "MpPlayer%d_%d", slot, mpg.level_count);
+    if (!r->model_made) {
+        mpg.ops.create_model(model, 18, slot % 4);   /* 18: the police of 01_HOUSE */
+        r->model_made = 1;
+    }
+    r->id = mpg.ops.add_character(name, script, model);
+    if (r->id < 0) {
+        mpg_say("player %d: no room for another character in this level", slot);
+        return;
+    }
+    mpg.ops.activate(r->id);
+    c = mpg_find(r->id);
+    if (c && mpg.ops.rd32(c + MPG_CHAR_MOVER)) {
+        mpg_point(at);
+        mpg.ops.teleport(mpg.ops.rd32(c + MPG_CHAR_MOVER), mpg.ops.point);
+    }
+    r->ordered = at;
+    r->last_order = 0;
+    mpg_say("player %d (%s) appears as %s at %.0f %.0f %.0f", slot, mpg.net.peers[slot].name, name, at.x, at.y, at.z);
+}
+
+static void mpg_drive(int slot, const MpState *s, uint32_t now)
+{
+    MpRemote *r = &mpg.remote[slot];
+    uint32_t c = mpg_find(r->id), mover;
+    MpVec here, target = s->pos;
+    float away, speed;
+    int run;
+    if (!c || !(mover = mpg.ops.rd32(c + MPG_CHAR_MOVER)) || !mpg_position(c, &here)) {
+        /* it was removed: killed, or by a script */
+        mpg_say("player %d: the character is gone, making a new one", slot);
+        r->id = -1;
+        r->retry = now + 3000;
+        return;
+    }
+    if (now - r->last_order < MPG_ORDER_MS)
+        return;
+    away = mpg_distance(here, target);
+    speed = sqrtf(s->vel.x * s->vel.x + s->vel.y * s->vel.y);
+    run = (s->flags & MP_RUNNING) || speed > MPG_RUN || away > MPG_FAR / 2;
+    if (away > MPG_FAR) {
+        mpg_point(target);
+        mpg.ops.teleport(mover, mpg.ops.point);
+    } else if (away > MPG_CLOSE && (mpg_distance(target, r->ordered) > MPG_CLOSE / 2 || run != r->ordered_run)) {
+        /* aim a little ahead, so it doesn't stop between two orders */
+        if (speed > 1) {
+            target.x += s->vel.x * 0.3f;
+            target.y += s->vel.y * 0.3f;
+        }
+        mpg_point(target);
+        mpg.ops.move_to(mover, mpg.ops.point, run);
+    } else {
+        return;
+    }
+    r->last_order = now;
+    r->ordered = s->pos;
+    r->ordered_run = run;
+}
+
+/* ---- the status file ------------------------------------------------------------------------ */
+
+/* Written about once a second, for the launcher to show: state=starting, waiting (for the host), playing, refused or
+ * lost; players=<number>; then a line per player, player<slot>=<name>. */
+static void mpg_write_status(uint32_t now, int in_level)
+{
+    FILE *f;
+    int i;
+    const char *state;
+    if (!mpg.status_path[0] || (now - mpg.last_status < 1000 && mpg.last_status))
+        return;
+    mpg.last_status = now;
+    if (mpg.net.refused)
+        state = "refused";
+    else if (mpg.net.slot < 0)
+        state = "waiting";
+    else if (!in_level)
+        state = "starting";
+    else
+        state = "playing";
+    f = fopen(mpg.status_path, "w");
+    if (!f)
+        return;
+    fprintf(f, "state=%s\nrole=%s\nslot=%d\nplayers=%d\n", state, mpg.net.cfg.role == MP_HOST ? "host" : "join",
+            mpg.net.slot, mp_players(&mpg.net));
+    if (mpg.net.refused)
+        fprintf(f, "reason=%s\n", mpg.net.refused == REFUSE_FULL ? "full" : mpg.net.refused == REFUSE_BUILD ? "version" : "level");
+    for (i = 0; i < MP_MAX_PLAYERS; i++)
+        if (i == mpg.net.slot)
+            fprintf(f, "player%d=%s\n", i, mpg.net.cfg.name);
+        else if (mpg.net.peers[i].used)
+            fprintf(f, "player%d=%s\n", i, mpg.net.peers[i].name);
+    fclose(f);
+}
+
+/* ---- each frame ------------------------------------------------------------------------------ */
+
+static void mpg_frame(uint32_t now)
+{
+    MpState mine, *state = NULL;
+    uint32_t player;
+    int i, slot;
+    if (!mpg.on)
+        return;
+    slot = (int)mpg.ops.rd32(MPG_PLAYER_SLOT);
+    player = slot >= 0 && slot < MPG_CHAR_COUNT ? mpg_char(slot) : 0;
+    memset(&mine, 0, sizeof mine);
+    if (player && (mpg.ops.rd32(player) & 0xFF) && mpg_position(player, &mine.pos)) {
+        uint32_t dt = now - mpg.last_pos_time;
+        if (mpg.last_pos_time && dt > 0 && dt < 500) {
+            float k = 1000.0f / (float)dt;
+            /* smoothed, because frames are uneven */
+            mpg.vel.x = mpg.vel.x * 0.7f + (mine.pos.x - mpg.last_pos.x) * k * 0.3f;
+            mpg.vel.y = mpg.vel.y * 0.7f + (mine.pos.y - mpg.last_pos.y) * k * 0.3f;
+            mpg.vel.z = mpg.vel.z * 0.7f + (mine.pos.z - mpg.last_pos.z) * k * 0.3f;
+        }
+        mpg.last_pos = mine.pos;
+        mpg.last_pos_time = now;
+        mine.vel = mpg.vel;
+        mine.time = now;
+        if (sqrtf(mine.vel.x * mine.vel.x + mine.vel.y * mine.vel.y) > MPG_RUN)
+            mine.flags |= MP_RUNNING;
+        state = &mine;
+        if (!mpg.level_since)
+            mpg.level_since = now ? now : 1;
+        mpg.last_seen = now;
+    } else if (mpg.level_since && now - mpg.last_seen > 1000) {
+        /* no player for a second: a new level is loading, and its characters are new */
+        mpg_new_level();
+    }
+    mp_update(&mpg.net, state, now);
+    mpg_write_status(now, state != NULL);
+    if (state && now - mpg.last_log >= 5000) {
+        mpg.last_log = now;
+        mpg_say("%d players. Here %.0f %.0f %.0f, speed %.0f", mp_players(&mpg.net), mine.pos.x, mine.pos.y, mine.pos.z,
+                sqrtf(mine.vel.x * mine.vel.x + mine.vel.y * mine.vel.y));
+    }
+    if (!state || now - mpg.level_since < MPG_SPAWN_MS)
+        return;
+    for (i = 0; i < MP_MAX_PLAYERS; i++) {
+        MpState s;
+        MpRemote *r = &mpg.remote[i];
+        if (i == mpg.net.slot)
+            continue;
+        if (!mp_remote(&mpg.net, i, now, &s)) {
+            if (r->id >= 0 && !mpg.net.peers[i].used) {
+                if (mpg_find(r->id))
+                    mpg.ops.deactivate(r->id);
+                r->id = -1;
+            }
+            continue;
+        }
+        if (r->id < 0) {
+            if ((int32_t)(now - r->retry) >= 0)
+                mpg_spawn(i, s.pos, now);
+        } else {
+            mpg_drive(i, &s, now);
+        }
+    }
+}
+
+#endif

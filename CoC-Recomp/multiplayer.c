@@ -1,96 +1,106 @@
-/* Native adapter for the same two-seat 01 House experiment as the Windows hook. */
+/* The multiplayer preview on macOS and Linux: connects mp_game.h (the same file as in DCotE-Launcher's
+ * src/multiplayer) to the converted game. The Windows game hook does the same with the same addresses. */
 #include "rt32.h"
 #include "multiplayer.h"
-#include "movement_link.h"
+#include "mp_game.h"
 
-#include <strings.h>
-#include <sys/stat.h>
 #include <time.h>
 
-#define GAME_SINGLETON 0x0040FED0u
-#define START_LEVEL 0x0040EB30u
-#define PLAYER_POSITION 0x007AB350u
-#define PROXY_MARKER 987654.0f
+#define MP_REGISTRY 0x008AAE10u
 
-static MpLink movement_link;
-static int enabled, requested, proxy_ready;
-static const char *arena;
-static uint32_t last_log;
+static uint32_t point;
+static int requested;
+
+static uint32_t now_ms(void) { return (uint32_t)(rt_clock_ns() / 1000000u); }
+static uint32_t m_rd32(uint32_t at) { return at ? rd32(at) : 0; }
+static float m_rdf(uint32_t at) { return at ? rdf(at) : 0.0f; }
+static void m_wrf(uint32_t at, float v) { wrf(at, v); }
+
+/* a thiscall of the game: this in ecx, arguments on the stack */
+static uint32_t call_this(uint32_t fn, uint32_t self, int n, const uint32_t *args)
+{
+    CPU *c = rt_cpu();
+    CPU saved = *c;
+    c->ecx = self;
+    uint32_t r = guest_call(c, fn, n, args);
+    *c = saved;
+    return r;
+}
+
+/* the game keeps the strings it is given: copies in game memory that are never freed */
+static void m_create_model(const char *name, int type, int variant)
+{
+    uint32_t args[] = { gstrdup(name), (uint32_t)type, (uint32_t)variant };
+    if (args[0]) call_this(0x005C9BF0u, MP_REGISTRY, 3, args);
+}
+static int32_t m_add_character(const char *name, const char *script, const char *model)
+{
+    uint32_t args[] = { 0, gstrdup(name), gstrdup(script), gstrdup(model) };
+    if (!args[1] || !args[2] || !args[3]) return -1;
+    return (int32_t)call_this(0x005C9B20u, MP_REGISTRY, 4, args);
+}
+static void m_activate(int32_t id) { uint32_t a[] = { (uint32_t)id }; call_this(0x005C9960u, MP_REGISTRY, 1, a); }
+static void m_deactivate(int32_t id) { uint32_t a[] = { (uint32_t)id }; call_this(0x005C99F0u, MP_REGISTRY, 1, a); }
+static void m_move_to(uint32_t mover, uint32_t at, int run)
+{
+    uint32_t args[] = { at, run ? 1u : 0u, 0, 0, 0, 0, 1 };   // as MoveToPositionWithoutSuspend, no script context
+    call_this(0x005BD970u, mover, 7, args);
+}
+static void m_teleport(uint32_t mover, uint32_t at) { uint32_t a[] = { at }; call_this(0x005BD5F0u, mover, 1, a); }
+static void m_start_level(const char *level)
+{
+    CPU *c = rt_cpu();
+    CPU saved = *c;
+    uint32_t game = guest_call(c, 0x0040FED0u, 0, NULL);
+    *c = saved;
+    uint32_t args[] = { gstrdup(level), 0 };
+    if (game && args[0]) call_this(0x0040EB30u, game, 2, args);
+}
+static void m_log(const char *text) { rt_log("[multiplayer] %s", text); }
 
 int coc_mp_configure(void)
 {
-    struct stat data;
-    int state = mp_configure(&movement_link, getenv("DCOTE_MP_SEAT"),
-                             getenv("DCOTE_MP_ADDRESS"), getenv("DCOTE_MP_CODE"));
-    if (state <= 0)
-        return state;
-    arena = getenv("DCOTE_MP_BUNDLE");
-    if (!arena || arena[0] != '/' || stat(arena, &data) || !S_ISREG(data.st_mode))
-        return -1;
-    enabled = 1;
+    char path[1100], why[160] = "";
+    MpConfig cfg;
+    MpGameOps ops = { m_rd32, m_rdf, m_wrf, 0, m_create_model, m_add_character, m_activate, m_deactivate,
+                      m_move_to, m_teleport, m_start_level, m_log };
+    snprintf(path, sizeof path, "%s/multiplayer-session.txt", rt_game_dir);
+    int found = mpg_read_session(path, &cfg, why, sizeof why);
+    if (!found) return 0;
+    snprintf(path, sizeof path, "%s/multiplayer-status.txt", rt_game_dir);
+    if (found < 0) {
+        FILE *f = fopen(path, "w");
+        rt_log("[multiplayer] not started: %s", why);
+        if (f) { fprintf(f, "state=failed\nreason=%s\n", why); fclose(f); }
+        return 0;
+    }
+    point = gmalloc(16);
+    ops.point = point;
+    if (!point || !mpg_begin(&ops, &cfg)) {
+        FILE *f = fopen(path, "w");
+        if (f) { fprintf(f, "state=failed\nreason=%s\n", point ? mpg.net.error : "no memory"); fclose(f); }
+        return 0;
+    }
+    snprintf(mpg.status_path, sizeof mpg.status_path, "%s", path);
+    rt_log("[multiplayer] %s as %s, level %s", cfg.role == MP_HOST ? "hosting" : "joining", cfg.name, cfg.level);
     return 1;
 }
 
 int coc_mp_active(void)
 {
-    return enabled;
+    return mpg.on;
 }
 
-int coc_mp_arena_path(const char *relative, char *output, size_t size)
-{
-    if (!enabled || strcasecmp(relative, "Scripts/01_house.bat"))
-        return 0;
-    int written = snprintf(output, size, "%s", arena);
-    return written > 0 && (size_t)written < size;
-}
-
+/* patches.txt, 0x586f71: the main menu is set up */
 void coc_mp_start(CPU *c)
 {
-    if (!enabled || requested)
-        return;
+    (void)c;
+    if (!mpg.on || requested) return;
     requested = 1;
-    CPU caller = *c;
-    uint32_t level = gstrdup("01_HOUSE");
-    c->ecx = guest_call(c, GAME_SINGLETON, 0, NULL);
-    if (level && c->ecx) {
-        uint32_t args[] = { level, 0 };
-        rt_log("[multiplayer] seat %d requested 01_HOUSE after menu initialization", movement_link.seat);
-        guest_call(c, START_LEVEL, 2, args);
-    }
-    *c = caller;
+    mpg_menu_ready();
 }
 
-/* Zero preserves the original teleport. One holds the proxy. Two applies a received position. */
-int coc_mp_proxy(uint32_t point, uint32_t *replacement)
+void coc_mp_frame(void)
 {
-    static uint32_t proxy_point;
-    struct timespec clock;
-    MpPosition remote;
-    if (!enabled || !point || rdf(point) != PROXY_MARKER ||
-        rdf(point + 4) != PROXY_MARKER + 1 || rdf(point + 8) != PROXY_MARKER + 2)
-        return 0;
-    if (!proxy_ready) {
-        proxy_ready = 1;
-        rt_log("[multiplayer] seat %d entered the 01_HOUSE proxy script", movement_link.seat);
-    }
-    if (clock_gettime(CLOCK_MONOTONIC, &clock) != 0)
-        return 1;
-    uint32_t now = (uint32_t)(clock.tv_sec * 1000ull + clock.tv_nsec / 1000000);
-    MpPosition local = { rdf(PLAYER_POSITION), rdf(PLAYER_POSITION + 4), rdf(PLAYER_POSITION + 8) };
-    if (!mp_update(&movement_link, local, now, &remote))
-        return 1;
-    if (!proxy_point)
-        proxy_point = gmalloc(sizeof(remote));
-    if (!proxy_point)
-        return 1;
-    wrf(proxy_point, remote.x);
-    wrf(proxy_point + 4, remote.y);
-    wrf(proxy_point + 8, remote.z);
-    *replacement = proxy_point;
-    if (now - last_log >= 250) {
-        rt_log("[multiplayer] local %u %.2f %.2f %.2f | remote %u %.2f %.2f %.2f", movement_link.next_sequence,
-               local.x, local.y, local.z, movement_link.remote_sequence, remote.x, remote.y, remote.z);
-        last_log = now;
-    }
-    return 2;
+    if (mpg.on) mpg_frame(now_ms());
 }

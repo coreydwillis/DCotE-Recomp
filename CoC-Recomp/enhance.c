@@ -21,6 +21,7 @@
 #include "rt32.h"
 #include "enhance.h"
 #include "fixes.h"
+#include "multiplayer.h"
 #include <sys/stat.h>
 #include <time.h>
 #include <math.h>
@@ -336,6 +337,7 @@ static uint32_t calib_menu;              // the HDRCALIBRATION menu (guest addre
 // the input hook (dinput8.c, once per keyboard read): gamepad input, the settings file when a menu changed them,
 // and the test image of HDR calibration while its menu is on the screen
 static void input_frame(void) {
+    coc_mp_frame();
     int changed = 0;
     for (size_t i = 0; i < NKEYS; i++) changed |= *field(rt_enh, i) != *field(&saved, i);
     int test = calib_menu && rd32(G_MENU_SHOWN) == calib_menu;
