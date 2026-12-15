@@ -29,12 +29,17 @@
 #define MPG_CHAR_ID 0x48u
 #define MPG_CHAR_BODY 0x16Cu          /* its position is at +0xC (GetPositionOfCharacter) */
 #define MPG_CHAR_MOVER 0x170u         /* what TeleportToPosition and MoveToPosition work on */
+#define MPG_MODEL_COUNT 0x008AAE08u   /* models made with CreateModel in this level, at most 50 */
+#define MPG_MODEL_MAX 50u
 
 #define MPG_SPAWN_MS 1500u            /* in the level this long before the others appear */
 #define MPG_ORDER_MS 100u             /* a new walking order at most this often */
 #define MPG_CLOSE 30.0f               /* nearer than this: no new order */
 #define MPG_FAR 600.0f                /* further than this: teleport */
 #define MPG_RUN 260.0f                /* faster than this, in units a second: run */
+#define MPG_REORDER_MS 1000u          /* the same order again this often, in case the game dropped it */
+#define MPG_STUCK_MS 3000u            /* no nearer in this long, and further than MPG_STUCK: teleport */
+#define MPG_STUCK 150.0f
 #define MPG_SESSION_AGE 600           /* a session file older than this many seconds is left */
 #define MPG_BUILD 0x43F60CACu         /* the 1.0(A) exe's link time: GOG, Steam and DCoTE Recomp, which is made from it */
 
@@ -56,6 +61,9 @@ typedef struct {
 typedef struct {
     int32_t id;         /* -1: none */
     int model_made;
+    uint32_t model_count;   /* the game's model count after this model was made: less means the models were cleared */
+    MpVec still;            /* where the character was at still_at, and hasn't gone far from since */
+    uint32_t still_at;
     uint32_t retry;     /* no new character before this time */
     uint32_t last_order;
     MpVec ordered;
@@ -277,9 +285,22 @@ static void mpg_spawn(int slot, MpVec at, uint32_t now)
     /* a model name per level and player: the game adds a model for every CreateModel */
     snprintf(model, sizeof model, "MpModel%d_%d", slot, mpg.level_count);
     snprintf(name, sizeof name, "MpPlayer%d_%d", slot, mpg.level_count);
+    if (r->model_made && mpg.ops.rd32(MPG_MODEL_COUNT) < r->model_count) {
+        mpg_say("player %d: the level's models were cleared, making the model again", slot);
+        r->model_made = 0;
+        mpg.level_count++;
+        snprintf(model, sizeof model, "MpModel%d_%d", slot, mpg.level_count);
+        snprintf(name, sizeof name, "MpPlayer%d_%d", slot, mpg.level_count);
+    }
     if (!r->model_made) {
+        if (mpg.ops.rd32(MPG_MODEL_COUNT) >= MPG_MODEL_MAX) {
+            mpg_say("player %d can't be shown: this level has %u models already", slot, MPG_MODEL_MAX);
+            r->retry = now + 30000;
+            return;
+        }
         mpg.ops.create_model(model, 18, slot % 4);   /* 18: the police of 01_HOUSE */
         r->model_made = 1;
+        r->model_count = mpg.ops.rd32(MPG_MODEL_COUNT);
     }
     r->id = mpg.ops.add_character(name, script, model);
     if (r->id < 0) {
@@ -294,6 +315,8 @@ static void mpg_spawn(int slot, MpVec at, uint32_t now)
     }
     r->ordered = at;
     r->last_order = 0;
+    r->still = at;
+    r->still_at = now;
     mpg_say("player %d (%s) appears as %s at %.0f %.0f %.0f", slot, mpg.net.peers[slot].name, name, at.x, at.y, at.z);
 }
 
@@ -316,10 +339,18 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
     away = mpg_distance(here, target);
     speed = sqrtf(s->vel.x * s->vel.x + s->vel.y * s->vel.y);
     run = (s->flags & MP_RUNNING) || speed > MPG_RUN || away > MPG_FAR / 2;
-    if (away > MPG_FAR) {
+    /* stuck: the character stays where it is while the player is away from it (a door, or no path there) */
+    if (mpg_distance(here, r->still) > 40.0f || away <= MPG_STUCK) {
+        r->still = here;
+        r->still_at = now;
+    }
+    if (away > MPG_FAR || now - r->still_at > MPG_STUCK_MS) {
         mpg_point(target);
         mpg.ops.teleport(mover, mpg.ops.point);
-    } else if (away > MPG_CLOSE && (mpg_distance(target, r->ordered) > MPG_CLOSE / 2 || run != r->ordered_run)) {
+        r->still = target;
+        r->still_at = now;
+    } else if (away > MPG_CLOSE && (mpg_distance(target, r->ordered) > MPG_CLOSE / 2 || run != r->ordered_run ||
+                                    now - r->last_order >= MPG_REORDER_MS)) {
         /* aim a little ahead, so it doesn't stop between two orders */
         if (speed > 1) {
             target.x += s->vel.x * 0.3f;
