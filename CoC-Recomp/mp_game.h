@@ -33,6 +33,12 @@
 #define MPG_CHAR_DEATH 0x1A0u         /* its CoCCharacterDeath: byte 0 is set once it is dead (0x59B240 does nothing then) */
 #define MPG_WORLD_MS 100u             /* how often the shared world is compared with the game */
 #define MPG_KILL_RETRY_MS 5000u
+#define MPG_DOBS 0x007A4E98u          /* the level's named objects (0x4FD170 returns it): +0xC a map of name to number, +4
+                                         of number to object, both MSVC std::map (the head at +4, its root at head+4) */
+#define MPG_DOOR_VTABLE 0x006908B0u   /* a door that opens (not a fake one): +0xA4 is 0 closed, 1 open, other values moving */
+#define MPG_DOOR_STATE 0xA4u
+#define MPG_DOOR_MAX 64
+#define MPG_DOOR_SCAN_MS 10000u       /* how often the level's doors are listed again */
 #define MPG_CHAR_ID 0x48u
 #define MPG_CHAR_BODY 0x16Cu          /* its position is at +0xC (GetPositionOfCharacter) */
 #define MPG_CHAR_MOVER 0x170u         /* what TeleportToPosition and MoveToPosition work on */
@@ -83,6 +89,8 @@ typedef struct {
     void (*fail)(const char *text);   /* shows the text to the player and closes the game; NULL: multiplayer stops */
     int (*view)(MpVec *dir);  /* where the camera looks (0x53E030 on the camera 0x7AB310), a unit vector; 0 if unknown */
     void (*kill)(uint32_t character);   /* as the script function Kill: CoCCharacterDeath (0x59B240) on its death state */
+    void (*door)(uint32_t door, int open);   /* as SetDoorOpen (0x5F5D30): the door's +0x50 (open) or +0x54 (close),
+                                                at once, with no script to wake */
 } MpGameOps;
 
 typedef struct {
@@ -114,6 +122,9 @@ typedef struct {
     uint32_t last_log;
     uint32_t last_world;                     /* when the shared world was last compared with the game */
     uint32_t kill_tried[MPG_CHAR_COUNT];     /* when a character the world says is dead was last killed here */
+    struct { uint32_t at; char name[MP_KEY]; uint32_t moved; int32_t last; } doors[MPG_DOOR_MAX];   /* last: -1 unseen */
+    int door_count;
+    uint32_t door_scan;
     uint32_t last_seen;         /* when the player was last in a level */
     char status_path[512];      /* where the launcher reads how the session is going */
     uint32_t last_status;
@@ -288,6 +299,8 @@ static void mpg_new_level(void)
     mpg.level_since = 0;
     mpg.level_count++;
     memset(mpg.kill_tried, 0, sizeof mpg.kill_tried);
+    mpg.door_count = 0;
+    mpg.door_scan = 0;
 }
 
 /* ---- characters ------------------------------------------------------------------------------ */
@@ -500,6 +513,119 @@ static int mpg_char_key(int index, char *key, size_t size)
     return snprintf(key, size, "%s/%s", mpg.net.cfg.level, name) < (int)size;
 }
 
+/* a std::string of MSVC 8 at 'at': its text, up to size - 1 */
+static void mpg_string(uint32_t at, char *out, size_t size)
+{
+    uint32_t length = mpg.ops.rd32(at + 0x14), room = mpg.ops.rd32(at + 0x18), text, i;
+    text = room >= 16 ? mpg.ops.rd32(at + 4) : at + 4;
+    for (i = 0; i < length && i + 1 < size && text; i++) {
+        uint32_t v = mpg.ops.rd32(text + i) & 0xFF;
+        if (v < 32 || v > 126)
+            break;
+        out[i] = (char)v;
+    }
+    out[i] = 0;
+}
+
+/* the object with this number in the level's objects, or 0 */
+static uint32_t mpg_dob(uint32_t number)
+{
+    uint32_t map = mpg.ops.rd32(MPG_DOBS + 4), head = map ? mpg.ops.rd32(map + 4) : 0, node;
+    int steps;
+    if (!head)
+        return 0;
+    node = mpg.ops.rd32(head + 4);
+    for (steps = 0; steps < 64 && node && node != head && !(mpg.ops.rd32(node + 0x15) & 0xFF); steps++) {
+        uint32_t key = mpg.ops.rd32(node + 0xC);
+        if (key == number)
+            return mpg.ops.rd32(node + 0x10);
+        node = mpg.ops.rd32(node + (number < key ? 0 : 8));
+    }
+    return 0;
+}
+
+/* Lists the level's doors by name: the name map's nodes hold the name at +0xC and the number at +0x28 */
+static void mpg_scan_doors(void)
+{
+    uint32_t map = mpg.ops.rd32(MPG_DOBS + 0xC), head = map ? mpg.ops.rd32(map + 4) : 0, stack[96];
+    int top = 0, visited = 0, before = mpg.door_count;
+    static struct { uint32_t at, moved; int32_t last; } old[MPG_DOOR_MAX];
+    for (top = 0; top < before; top++) {
+        old[top].at = mpg.doors[top].at;
+        old[top].moved = mpg.doors[top].moved;
+        old[top].last = mpg.doors[top].last;
+    }
+    top = 0;
+    mpg.door_count = 0;
+    if (!head)
+        return;
+    stack[top++] = mpg.ops.rd32(head + 4);
+    while (top && visited < 4096) {
+        uint32_t node = stack[--top], dob;
+        if (!node || node == head || (mpg.ops.rd32(node + 0x2D) & 0xFF))
+            continue;
+        visited++;
+        if (top + 2 <= (int)(sizeof stack / sizeof stack[0])) {
+            stack[top++] = mpg.ops.rd32(node);
+            stack[top++] = mpg.ops.rd32(node + 8);
+        }
+        dob = mpg_dob(mpg.ops.rd32(node + 0x28));
+        if (dob && mpg.ops.rd32(dob) == MPG_DOOR_VTABLE && mpg.door_count < MPG_DOOR_MAX) {
+            char name[MP_KEY];
+            mpg_string(node + 0xC, name, sizeof name);
+            if (name[0] && snprintf(mpg.doors[mpg.door_count].name, MP_KEY, "%s/%s", mpg.net.cfg.level, name) < MP_KEY) {
+                int k;
+                mpg.doors[mpg.door_count].at = dob;
+                mpg.doors[mpg.door_count].moved = 0;
+                mpg.doors[mpg.door_count].last = -1;
+                for (k = 0; k < before; k++)   /* a door listed before keeps what was seen of it */
+                    if (old[k].at == dob) {
+                        mpg.doors[mpg.door_count].moved = old[k].moved;
+                        mpg.doors[mpg.door_count].last = old[k].last;
+                    }
+                mpg.door_count++;
+            }
+        }
+    }
+}
+
+/* Doors: one that opens or closes here (its state isn't the one last seen) is shared, and one the world says is open
+ * (or closed) is opened (or closed) here. A door on its way (neither 0 nor 1) waits, and so does one this code moved
+ * less than a second ago. */
+static void mpg_world_doors(uint32_t now)
+{
+    int i;
+    if (!mpg.door_scan || now - mpg.door_scan >= MPG_DOOR_SCAN_MS) {
+        int before = mpg.door_count;
+        mpg.door_scan = now ? now : 1;
+        mpg_scan_doors();
+        if (mpg.door_count != before)
+            mpg_say("%d doors in the shared world", mpg.door_count);
+    }
+    for (i = 0; i < mpg.door_count; i++) {
+        uint32_t state = mpg.ops.rd32(mpg.doors[i].at + MPG_DOOR_STATE);
+        int32_t want;
+        int known = mp_world_value(&mpg.net, MP_W_DOOR, mpg.doors[i].name, &want);
+        if (state > 1 || (mpg.doors[i].moved && now - mpg.doors[i].moved < 1000))
+            continue;
+        if (mpg.doors[i].last >= 0 && (int32_t)state != mpg.doors[i].last) {
+            /* moved here: by this player, a script or this code */
+            if (!known || want != (int32_t)state)
+                mpg_say("%s %s here: shared", mpg.doors[i].name, state ? "opened" : "closed");
+            mp_world_set(&mpg.net, MP_W_DOOR, mpg.doors[i].name, (int32_t)state);
+        } else if (known && want != (int32_t)state && mpg.ops.door) {
+            mpg_say("%s %s in another player's game: %s here", mpg.doors[i].name, want ? "opened" : "closed",
+                    want ? "opening it" : "closing it");
+            mpg.ops.door(mpg.doors[i].at, want != 0);
+            mpg.doors[i].moved = now ? now : 1;
+        } else if (!known && state == 1) {
+            /* open from the start: the world learns it, so a player who closes it later is a change */
+            mp_world_set(&mpg.net, MP_W_DOOR, mpg.doors[i].name, 1);
+        }
+        mpg.doors[i].last = (int32_t)state;
+    }
+}
+
 /* Compares the game with the shared world: what happened here goes to the others, and what happened there is made to
  * happen here. Deaths so far: a character that died here is dead in the world, and one the world says is dead is
  * killed here (a death can't be undone, so the world's "alive" is never made true here). */
@@ -509,6 +635,7 @@ static void mpg_world(uint32_t now)
     if (now - mpg.last_world < MPG_WORLD_MS)
         return;
     mpg.last_world = now;
+    mpg_world_doors(now);
     for (i = 0; i < MPG_CHAR_COUNT; i++) {
         char key[MP_KEY];
         uint32_t c = mpg_char(i), death;
