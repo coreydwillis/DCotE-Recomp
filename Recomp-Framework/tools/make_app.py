@@ -115,6 +115,8 @@ with open(os.path.join(contents, "Info.plist"), "wb") as f:
         # online services of older games often use plain http://
         "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True},
         "NSSupportsAutomaticGraphicsSwitching": True,
+        # multiplayer: macOS 15 and later ask before a program sends to other computers on the local network
+        "NSLocalNetworkUsageDescription": "Multiplayer sends your position to the other players' computers on your network.",
         # a game: macOS can turn on Game Mode while the app is in full screen
         **({"LSSupportsGameMode": True} if category == "public.app-category.games" else {}),
     }, f)
