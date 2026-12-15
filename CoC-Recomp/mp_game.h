@@ -32,6 +32,7 @@
 #define MPG_CHAR_MOVER 0x170u         /* what TeleportToPosition and MoveToPosition work on */
 #define MPG_MENU_SHOWN 0x006C8590u    /* the menu manager (0x6C8560) +0x30: the menu on the screen, 0 for none */
 #define MPG_MENU_WAIT_MS 1000u        /* the main menu this long on the screen before the level starts */
+#define MPG_APP_ACTIVE 0x006C8074u    /* the game's application (0x6C8040) +0x34: it has the focus; without, it doesn't run */
 #define MPG_MODEL_COUNT 0x008AAE08u   /* models made with CreateModel in this level, at most 50 */
 #define MPG_MODEL_MAX 50u
 
@@ -40,7 +41,11 @@
 #define MPG_CLOSE 30.0f               /* nearer than this: no new order */
 #define MPG_FAR 600.0f                /* further than this: teleport */
 #define MPG_RUN 260.0f                /* faster than this, in units a second: run */
+#define MPG_CATCH_UP 120.0f           /* further behind than this: run to catch up */
+#define MPG_FLOOR 400.0f              /* higher or lower than this: another floor, teleport */
 #define MPG_REORDER_MS 1000u          /* the same order again this often, in case the game dropped it */
+#define MPG_REORDER_DIST 120.0f       /* a new order when the player has gone this far from the last one */
+#define MPG_LEAD 0.6f                 /* seconds ahead of the player that an order aims */
 #define MPG_STUCK_MS 3000u            /* no nearer in this long, and further than MPG_STUCK: teleport */
 #define MPG_STUCK 150.0f
 #define MPG_SESSION_AGE 600           /* a session file older than this many seconds is left */
@@ -59,6 +64,7 @@ typedef struct {
     void (*teleport)(uint32_t mover, uint32_t point);
     void (*start_level)(const char *level);
     void (*log)(const char *text);
+    void (*wake)(void);   /* WM_ACTIVATEAPP (active) to the game's window procedure (0x406910) */
 } MpGameOps;
 
 typedef struct {
@@ -79,6 +85,7 @@ typedef struct {
     MpNet net;
     int started;
     uint32_t menu_since;        /* when a menu was first seen on the screen; 0 not yet */
+    uint32_t woken;             /* when the game was last told it has the focus */
     uint32_t level_since;       /* when the player was first seen in this level; 0 not yet */
     int level_count;            /* new levels so far, for unique model names */
     MpRemote remote[MP_MAX_PLAYERS];
@@ -251,6 +258,12 @@ static int mpg_position(uint32_t character, MpVec *out)
     return isfinite(out->x) && isfinite(out->y) && isfinite(out->z);
 }
 
+/* A place in a level: in its first frames a character is still at 0 0 0, and a character put there crashes the game. */
+static int mpg_placed(MpVec v)
+{
+    return isfinite(v.x) && isfinite(v.y) && isfinite(v.z) && fabsf(v.x) + fabsf(v.y) + fabsf(v.z) > 1.0f;
+}
+
 static void mpg_point(MpVec v)
 {
     mpg.ops.wrf(mpg.ops.point, v.x);
@@ -258,10 +271,11 @@ static void mpg_point(MpVec v)
     mpg.ops.wrf(mpg.ops.point + 8, v.z);
 }
 
+/* On the ground: a character's position is about 130 units above the player's, and stairs don't count. */
 static float mpg_distance(MpVec a, MpVec b)
 {
-    float x = a.x - b.x, y = a.y - b.y, z = a.z - b.z;
-    return sqrtf(x * x + y * y + z * z);
+    float x = a.x - b.x, y = a.y - b.y;
+    return sqrtf(x * x + y * y);
 }
 
 /* The startup script of a character that stands for another player: the level's own stats-only script, so nothing
@@ -338,27 +352,27 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
         r->retry = now + 3000;
         return;
     }
-    if (now - r->last_order < MPG_ORDER_MS)
+    if (now - r->last_order < MPG_ORDER_MS || !mpg_placed(target))
         return;
     away = mpg_distance(here, target);
     speed = sqrtf(s->vel.x * s->vel.x + s->vel.y * s->vel.y);
-    run = (s->flags & MP_RUNNING) || speed > MPG_RUN || away > MPG_FAR / 2;
+    run = (s->flags & MP_RUNNING) || speed > MPG_RUN || away > MPG_CATCH_UP;
     /* stuck: the character stays where it is while the player is away from it (a door, or no path there) */
     if (mpg_distance(here, r->still) > 40.0f || away <= MPG_STUCK) {
         r->still = here;
         r->still_at = now;
     }
-    if (away > MPG_FAR || now - r->still_at > MPG_STUCK_MS) {
+    if (away > MPG_FAR || fabsf(here.z - target.z) > MPG_FLOOR || now - r->still_at > MPG_STUCK_MS) {
         mpg_point(target);
         mpg.ops.teleport(mover, mpg.ops.point);
         r->still = target;
         r->still_at = now;
-    } else if (away > MPG_CLOSE && (mpg_distance(target, r->ordered) > MPG_CLOSE / 2 || run != r->ordered_run ||
+    } else if (away > MPG_CLOSE && (mpg_distance(target, r->ordered) > MPG_REORDER_DIST || run != r->ordered_run ||
                                     now - r->last_order >= MPG_REORDER_MS)) {
-        /* aim a little ahead, so it doesn't stop between two orders */
+        /* aim ahead, so it doesn't stop between two orders: each new order starts its walk again */
         if (speed > 1) {
-            target.x += s->vel.x * 0.3f;
-            target.y += s->vel.y * 0.3f;
+            target.x += s->vel.x * MPG_LEAD;
+            target.y += s->vel.y * MPG_LEAD;
         }
         mpg_point(target);
         mpg.ops.move_to(mover, mpg.ops.point, run);
@@ -414,6 +428,11 @@ static void mpg_frame(uint32_t now)
     int i, slot;
     if (!mpg.on)
         return;
+    /* the game only runs with the focus (a game started behind another window never had it); in a session it runs anyway */
+    if (mpg.ops.wake && !(mpg.ops.rd32(MPG_APP_ACTIVE) & 0xFF) && now - mpg.woken >= 1000) {
+        mpg.woken = now;
+        mpg.ops.wake();
+    }
     if (!mpg.started) {
         if (!mpg.ops.rd32(MPG_MENU_SHOWN))
             mpg.menu_since = 0;
@@ -425,7 +444,7 @@ static void mpg_frame(uint32_t now)
     slot = (int)mpg.ops.rd32(MPG_PLAYER_SLOT);
     player = slot >= 0 && slot < MPG_CHAR_COUNT ? mpg_char(slot) : 0;
     memset(&mine, 0, sizeof mine);
-    if (player && (mpg.ops.rd32(player) & 0xFF) && mpg_position(player, &mine.pos)) {
+    if (player && (mpg.ops.rd32(player) & 0xFF) && mpg_position(player, &mine.pos) && mpg_placed(mine.pos)) {
         uint32_t dt = now - mpg.last_pos_time;
         if (mpg.last_pos_time && dt > 0 && dt < 500) {
             float k = 1000.0f / (float)dt;
@@ -454,6 +473,14 @@ static void mpg_frame(uint32_t now)
         mpg.last_log = now;
         mpg_say("%d players. Here %.0f %.0f %.0f, speed %.0f", mp_players(&mpg.net), mine.pos.x, mine.pos.y, mine.pos.z,
                 sqrtf(mine.vel.x * mine.vel.x + mine.vel.y * mine.vel.y));
+        for (i = 0; i < MP_MAX_PLAYERS; i++) {
+            MpState s;
+            MpVec at;
+            uint32_t c = mpg.remote[i].id >= 0 ? mpg_find(mpg.remote[i].id) : 0;
+            if (i != mpg.net.slot && c && mpg_position(c, &at) && mp_remote(&mpg.net, i, now, &s))
+                mpg_say("  player %d's character at %.0f %.0f %.0f, %.0f from where that player is", i, at.x, at.y, at.z,
+                        mpg_distance(at, s.pos));
+        }
     }
     if (!state || now - mpg.level_since < MPG_SPAWN_MS)
         return;
@@ -471,7 +498,7 @@ static void mpg_frame(uint32_t now)
             continue;
         }
         if (r->id < 0) {
-            if ((int32_t)(now - r->retry) >= 0)
+            if ((int32_t)(now - r->retry) >= 0 && mpg_placed(s.pos))
                 mpg_spawn(i, s.pos, now);
         } else {
             mpg_drive(i, &s, now);
