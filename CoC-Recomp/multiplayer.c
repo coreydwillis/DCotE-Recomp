@@ -97,6 +97,77 @@ static void m_door(uint32_t door, int open)
     if (fn) call_this(fn, door, 2, args);
 }
 
+static void m_lock(uint32_t door, int locked)
+{
+    call_this(locked ? 0x004FDD10u : 0x004FDD20u, door, 0, NULL);
+}
+
+static int m_inventory(const char *name, int change)
+{
+    uint32_t inv = call_this(0x0042ADD0u, 0, 0, NULL), text = gstrdup(name);
+    if (!inv || !text)
+        return -1;
+    uint32_t id = call_this(0x0042B320u, inv, 1, &text);
+    gfree(text);
+    if (id >= 64)
+        return -1;
+    uint32_t args[] = { id, 1, 1 };
+    if (change > 0)
+        call_this(0x0042A090u, inv, 3, args);
+    else if (change < 0)
+        call_this(0x0042A370u, inv, 1, args);
+    return call_this(0x0042A020u, inv, 1, args) != 0;
+}
+
+static int m_hide_pickup(const char *name)
+{
+    uint32_t objects = call_this(0x004FD170u, 0, 0, NULL), args[] = { gstrdup(name), 0x12 };
+    if (!objects || !args[0])
+        return 0;
+    uint32_t pickup = call_this(0x004FA810u, objects, 2, args);
+    gfree(args[0]);
+    if (!pickup || !rd32(pickup + 0x5C))
+        return 0;
+    uint32_t off = 0;
+    call_this(0x0051A890u, pickup, 1, &off);
+    return 1;
+}
+
+static int m_run_script(const char *path)
+{
+    uint32_t scripts = call_this(0x00489BB0u, 0, 0, NULL), text = gstrdup(path);
+    if (!scripts || !text)
+        return 0;
+    uint32_t started = call_this(0x004895A0u, scripts, 1, &text);
+    gfree(text);
+    return started != 0;
+}
+
+static int m_catchup_pressed(void)
+{
+    extern uint8_t rt_keys[256];
+    return rt_keys[0x79] != 0;   /* F10 */
+}
+
+static void m_scene_object(int type, const char *name)
+{
+    uint32_t objects = call_this(0x004FD170u, 0, 0, NULL), args[] = { gstrdup(name), (uint32_t)type };
+    if (!objects || !args[0])
+        return;
+    uint32_t object = call_this(0x004FA810u, objects, 2, args), off = 0;
+    gfree(args[0]);
+    if (!object)
+        return;
+    if (type == MPG_SCENE_PLANAR)
+        call_this(0x0050DEC0u, object, 1, &off);
+    else if (type == MPG_SCENE_ANIMATION)
+        call_this(0x00516AC0u, object, 0, NULL);
+    else if (type == MPG_SCENE_STATIC && rd32(object + 0x2C) && rd32(object + 0x30)) {
+        call_this(0x00510F50u, object, 1, &off);
+        call_this(0x00510F30u, object, 1, &off);
+    }
+}
+
 static void m_wake(void)
 {
     CPU *c = rt_cpu();
@@ -111,7 +182,8 @@ int coc_mp_configure(void)
     char path[1100], why[160] = "";
     MpConfig cfg;
     MpGameOps ops = { m_rd32, m_rdf, m_wrf, 0, m_create_model, m_add_character, m_activate, m_deactivate,
-                      m_move_to, m_teleport, m_start_level, m_log, m_wake, m_fail, m_view, m_kill, m_door };
+                      m_move_to, m_teleport, m_start_level, m_log, m_wake, m_fail, m_view, m_kill, m_door,
+                      m_lock, m_inventory, m_hide_pickup, m_run_script, m_catchup_pressed, m_scene_object };
     snprintf(path, sizeof path, "%s/multiplayer-session.txt", rt_game_dir);
     int found = mpg_read_session(path, &cfg, why, sizeof why);
     if (!found) return 0;
