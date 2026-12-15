@@ -32,6 +32,14 @@
 #define MPG_CHAR_ID 0x48u
 #define MPG_CHAR_BODY 0x16Cu          /* its position is at +0xC (GetPositionOfCharacter) */
 #define MPG_CHAR_MOVER 0x170u         /* what TeleportToPosition and MoveToPosition work on */
+#define MPG_CHAR_ACTOR 0x168u         /* [[character+0x168]]: its actor, which keeps the facing (GetCharacterOrientation) */
+#define MPG_ACTOR_TURN_TO 0x40u       /* the actor's facing to turn to, in radians; the AI sets it to the way it walks */
+#define MPG_ACTOR_TURN 0x44u          /* the same, on its way: the game turns the facing towards these two */
+#define MPG_ACTOR_YAW 0x48u           /* the facing in radians: the direction is (sin, cos), as 0x590DD0 makes it */
+#define MPG_FACE_SPEED 60.0f          /* slower than this, in units a second: the character turns where its player looks */
+#define MPG_JACK_TYPE 50              /* "Jack - Mirror Image" in 01_HOUSE's art: the host is shown as Jack */
+#define MPG_JACK_VARIANT 1
+#define MPG_POLICE_TYPE 18            /* the police of 01_HOUSE, for the other players */
 #define MPG_MENU_SHOWN 0x006C8590u    /* the menu manager (0x6C8560) +0x30: the menu on the screen, 0 for none */
 #define MPG_MENU_WAIT_MS 1000u        /* the main menu this long on the screen before the level starts */
 #define MPG_GIVE_UP_MS 30000u         /* a joining player with no answer from the host this long after the menu: give up */
@@ -69,6 +77,7 @@ typedef struct {
     void (*log)(const char *text);
     void (*wake)(void);   /* WM_ACTIVATEAPP (active) to the game's window procedure (0x406910) */
     void (*fail)(const char *text);   /* shows the text to the player and closes the game; NULL: multiplayer stops */
+    int (*view)(MpVec *dir);  /* where the camera looks (0x53E030 on the camera 0x7AB310), a unit vector; 0 if unknown */
 } MpGameOps;
 
 typedef struct {
@@ -96,6 +105,7 @@ typedef struct {
     MpVec last_pos;
     uint32_t last_pos_time;
     MpVec vel;
+    float yaw, pitch;           /* where this player last looked */
     uint32_t last_log;
     uint32_t last_seen;         /* when the player was last in a level */
     char status_path[512];      /* where the launcher reads how the session is going */
@@ -362,7 +372,10 @@ static void mpg_spawn(int slot, MpVec at, uint32_t now)
             r->retry = now + 30000;
             return;
         }
-        mpg.ops.create_model(model, 18, slot % 4);   /* 18: the police of 01_HOUSE */
+        if (slot == 0)
+            mpg.ops.create_model(model, MPG_JACK_TYPE, MPG_JACK_VARIANT);
+        else
+            mpg.ops.create_model(model, MPG_POLICE_TYPE, slot % 4);
         r->model_made = 1;
         r->model_count = mpg.ops.rd32(MPG_MODEL_COUNT);
     }
@@ -384,6 +397,25 @@ static void mpg_spawn(int slot, MpVec at, uint32_t now)
     mpg_say("player %d (%s) appears as %s at %.0f %.0f %.0f", slot, mpg.net.peers[slot].name, name, at.x, at.y, at.z);
 }
 
+/* Standing, or nearly: the character is told to turn to where its player looks, and the game turns it there as it
+ * turns its own characters (the facing written straight away is turned back). Walking, the game turns it the way it
+ * walks. */
+static void mpg_face(uint32_t c, const MpState *s)
+{
+    uint32_t actor = mpg.ops.rd32(c + MPG_CHAR_ACTOR);
+    float speed = sqrtf(s->vel.x * s->vel.x + s->vel.y * s->vel.y), have, to;
+    if (actor)
+        actor = mpg.ops.rd32(actor);
+    if (!actor || speed > MPG_FACE_SPEED || !isfinite(s->yaw))
+        return;
+    have = mpg.ops.rdf(actor + MPG_ACTOR_YAW);
+    if (!isfinite(have) || have > 100.0f || have < -100.0f)
+        return;
+    to = mp_turn(have, s->yaw, 1.0f);   /* near the facing it has, so it turns the short way */
+    mpg.ops.wrf(actor + MPG_ACTOR_TURN_TO, to);
+    mpg.ops.wrf(actor + MPG_ACTOR_TURN, to);
+}
+
 static void mpg_drive(int slot, const MpState *s, uint32_t now)
 {
     MpRemote *r = &mpg.remote[slot];
@@ -398,6 +430,7 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
         r->retry = now + 3000;
         return;
     }
+    mpg_face(c, s);
     if (now - r->last_order < MPG_ORDER_MS || !mpg_placed(target))
         return;
     away = mpg_distance(here, target);
@@ -524,6 +557,18 @@ static void mpg_frame(uint32_t now)
         mpg.last_pos_time = now;
         mine.vel = mpg.vel;
         mine.time = now;
+        {
+            MpVec look;
+            if (mpg.ops.view && mpg.ops.view(&look) && isfinite(look.x) && isfinite(look.y) && isfinite(look.z) &&
+                fabsf(look.x) + fabsf(look.y) > 1e-3f) {
+                mpg.yaw = atan2f(look.x, look.y);
+                mpg.pitch = asinf(look.z > 1.0f ? 1.0f : look.z < -1.0f ? -1.0f : look.z);
+            } else if (sqrtf(mine.vel.x * mine.vel.x + mine.vel.y * mine.vel.y) > MPG_FACE_SPEED) {
+                mpg.yaw = atan2f(mine.vel.x, mine.vel.y);   /* without a camera: the way the player walks */
+            }
+            mine.yaw = mpg.yaw;
+            mine.pitch = mpg.pitch;
+        }
         if (sqrtf(mine.vel.x * mine.vel.x + mine.vel.y * mine.vel.y) > MPG_RUN)
             mine.flags |= MP_RUNNING;
         state = &mine;
@@ -538,15 +583,20 @@ static void mpg_frame(uint32_t now)
     mpg_write_status(now, state != NULL);
     if (state && now - mpg.last_log >= 5000) {
         mpg.last_log = now;
-        mpg_say("%d players. Here %.0f %.0f %.0f, speed %.0f", mp_players(&mpg.net), mine.pos.x, mine.pos.y, mine.pos.z,
-                sqrtf(mine.vel.x * mine.vel.x + mine.vel.y * mine.vel.y));
+        mpg_say("%d players. Here %.0f %.0f %.0f, speed %.0f, looking at %.0f degrees, %.0f up", mp_players(&mpg.net),
+                mine.pos.x, mine.pos.y, mine.pos.z, sqrtf(mine.vel.x * mine.vel.x + mine.vel.y * mine.vel.y),
+                mine.yaw * 57.2958f, mine.pitch * 57.2958f);
         for (i = 0; i < MP_MAX_PLAYERS; i++) {
             MpState s;
             MpVec at;
             uint32_t c = mpg.remote[i].id >= 0 ? mpg_find(mpg.remote[i].id) : 0;
-            if (i != mpg.net.slot && c && mpg_position(c, &at) && mp_remote(&mpg.net, i, now, &s))
-                mpg_say("  player %d's character at %.0f %.0f %.0f, %.0f from where that player is", i, at.x, at.y, at.z,
-                        mpg_distance(at, s.pos));
+            if (i != mpg.net.slot && c && mpg_position(c, &at) && mp_remote(&mpg.net, i, now, &s)) {
+                uint32_t actor = mpg.ops.rd32(c + MPG_CHAR_ACTOR);
+                float facing = actor && (actor = mpg.ops.rd32(actor)) != 0 ? mpg.ops.rdf(actor + MPG_ACTOR_YAW) : 0.0f;
+                mpg_say("  player %d's character at %.0f %.0f %.0f, %.0f from where that player is; faces %.0f degrees, "
+                        "that player looks at %.0f", i, at.x, at.y, at.z, mpg_distance(at, s.pos),
+                        mp_turn(0.0f, facing, 1.0f) * 57.2958f, s.yaw * 57.2958f);
+            }
         }
     }
     if (!state || now - mpg.level_since < MPG_SPAWN_MS)
