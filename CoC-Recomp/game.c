@@ -233,14 +233,6 @@ int main(int argc, char **argv) {
     else snprintf(rt_data_dir, sizeof rt_data_dir, "%s/.local/share/dcote-recomp", home);
     for (char *p = rt_data_dir + 1; (p = strchr(p, '/')); p++) { *p = 0; mkdir(rt_data_dir, 0700); *p = '/'; }
 #endif
-    int multiplayer = coc_mp_configure();
-    if (multiplayer < 0) return start_error("The multiplayer LAN session or 01 House arena bundle is invalid.");
-    if (multiplayer) {
-        const char *profile = getenv("DCOTE_MP_PROFILE");
-        if (!profile || profile[0] != '/' || strlen(profile) >= sizeof rt_data_dir)
-            return start_error("Choose an isolated multiplayer profile folder.");
-        strcpy(rt_data_dir, profile);
-    }
     if (mkdir(rt_data_dir, 0755) != 0 && errno != EEXIST) return start_error("can't create %s: %s", rt_data_dir, strerror(errno));
     if (argc == 3 && !strcmp(argv[1], "--prepare")) return prepare(argv[2]);
     rt_log_file("game.log");
@@ -284,6 +276,7 @@ int main(int argc, char **argv) {
     snprintf(rt_cmdline, sizeof rt_cmdline, "\"%s\\%s\"", rt_game.win_dir, rt_game.exe);
 
     rt_init(image);
+    coc_mp_configure();   // after rt_init: it needs game memory
     coc_enh_init();
     static const char key[] = "HKEY_CURRENT_USER\\Software\\Bethesda Softworks\\Call Of Cthulhu DCoTE\\Settings";
     // the value GOG's installer writes (goggame-1189711155.script, registryKey2)
