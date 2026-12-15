@@ -38,7 +38,7 @@ typedef int mp_socket;
 #define MP_NO_SOCKET (-1)
 #endif
 
-#define MP_VERSION 3
+#define MP_VERSION 4
 #define MP_PORT 39741
 #define MP_MAX_PLAYERS 4
 #define MP_NAME 24
@@ -62,6 +62,8 @@ typedef struct {
     uint32_t time;   /* the sender's clock, in ms */
     MpVec pos, vel;  /* the game's units, and units a second */
     uint8_t flags;
+    float yaw;       /* where the player looks, in radians as a character's facing: the direction is (sin, cos) */
+    float pitch;     /* up (+) or down (-), in radians */
 } MpState;
 
 typedef struct {
@@ -165,6 +167,25 @@ static float mp_getf(MpBuf *b)
     return f;
 }
 static MpVec mp_getvec(MpBuf *b) { MpVec v; v.x = mp_getf(b); v.y = mp_getf(b); v.z = mp_getf(b); return v; }
+/* an angle in radians: more than a turn either way isn't one */
+static float mp_get_angle(MpBuf *b)
+{
+    float a = mp_getf(b);
+    if (a > 7.0f || a < -7.0f)
+        b->bad = 1;
+    return a;
+}
+
+/* from angle a towards b by k (0 to 1), the short way round */
+static float mp_turn(float a, float b, float k)
+{
+    float d = b - a;
+    while (d > 3.14159265f)
+        d -= 6.28318531f;
+    while (d < -3.14159265f)
+        d += 6.28318531f;
+    return a + d * k;
+}
 /* a name from the network: printable ASCII only, always ended */
 static void mp_getname(MpBuf *b, char *out, size_t k)
 {
@@ -195,7 +216,7 @@ static size_t mp_body(int kind)
     case MSG_JOIN: return MP_NAME + 4 + MP_LEVEL;
     case MSG_WELCOME: return 2 + MP_LEVEL;
     case MSG_REFUSE: return 1;
-    case MSG_STATE: return 4 + 24 + 1;
+    case MSG_STATE: return 4 + 24 + 1 + 8;
     case MSG_ROSTER: return 1 + MP_MAX_PLAYERS * (1 + MP_NAME);
     case MSG_LEAVE: return 0;
     case MSG_PING: return 0;
@@ -396,6 +417,8 @@ static void mp_send_state_to(MpNet *n, int slot, const MpState *s, const struct 
     mp_putvec(&b, s->pos);
     mp_putvec(&b, s->vel);
     mp_put8(&b, s->flags);
+    mp_putf(&b, s->yaw);
+    mp_putf(&b, s->pitch);
     if (!b.bad)
         mp_send(n, d, b.at, to);
 }
@@ -499,6 +522,8 @@ static void mp_host_read(MpNet *n, MpBuf *b, int kind, uint32_t seq, const struc
         s.pos = mp_getvec(b);
         s.vel = mp_getvec(b);
         s.flags = mp_get8(b);
+        s.yaw = mp_get_angle(b);
+        s.pitch = mp_get_angle(b);
         if (b->bad)
             return;
         mp_store_state(&n->peers[slot], &s, seq, now);
@@ -588,6 +613,8 @@ static void mp_join_read(MpNet *n, MpBuf *b, int kind, int sender, uint32_t seq,
         s.pos = mp_getvec(b);
         s.vel = mp_getvec(b);
         s.flags = mp_get8(b);
+        s.yaw = mp_get_angle(b);
+        s.pitch = mp_get_angle(b);
         if (b->bad || sender >= MP_MAX_PLAYERS || sender == n->slot)
             return;
         if (!n->peers[sender].used) {
@@ -765,6 +792,8 @@ static int mp_remote(const MpNet *n, int slot, uint32_t now, MpState *out)
         out->pos.x = p->s[0].pos.x + (p->s[1].pos.x - p->s[0].pos.x) * k;
         out->pos.y = p->s[0].pos.y + (p->s[1].pos.y - p->s[0].pos.y) * k;
         out->pos.z = p->s[0].pos.z + (p->s[1].pos.z - p->s[0].pos.z) * k;
+        out->yaw = mp_turn(p->s[0].yaw, p->s[1].yaw, k);
+        out->pitch = p->s[0].pitch + (p->s[1].pitch - p->s[0].pitch) * k;
         return 1;
     }
     ahead = (t - span) / 1000.0f;
