@@ -155,6 +155,26 @@ static int m_run_script(const char *path)
     return started != 0;
 }
 
+/* A level script's global number (D_SetGlobalInt): 0x488F00 on the scripts (0x489BB0), not the lasting store.
+   It asserts when the level's number store isn't made yet, so that is checked first. */
+static int m_global_int(const char *name, int32_t *value)
+{
+    uint32_t scripts = call_this(0x00489BB0u, 0, 0, NULL);
+    *value = 0;
+    if (!scripts || !rd32(scripts + 0x11ECu + 4))
+        return 0;
+    uint32_t args[] = { gstrdup(name), gmalloc(4), 0 };
+    int found = 0;
+    if (args[0] && args[1]) {
+        wr32(args[1], 0);
+        found = (call_this(0x00488F00u, scripts, 3, args) & 0xFF) != 0;
+        *value = (int32_t)rd32(args[1]);
+    }
+    if (args[0]) gfree(args[0]);
+    if (args[1]) gfree(args[1]);
+    return found;
+}
+
 static int m_catchup_pressed(void)
 {
     extern uint8_t rt_keys[256];
@@ -212,7 +232,7 @@ int coc_mp_configure(void)
     MpGameOps ops = { m_rd32, m_rdf, m_wrf, 0, m_create_model, m_add_character, m_activate, m_deactivate,
                       m_move_to, m_teleport, m_start_level, m_log, m_wake, m_fail, m_view, m_kill, m_door,
                       m_lock, m_inventory, m_hide_pickup, m_run_script, m_catchup_pressed, m_scene_object, m_teleport_player,
-                      m_find_object, m_notice };
+                      m_find_object, m_notice, m_global_int };
     snprintf(path, sizeof path, "%s/multiplayer-session.txt", rt_game_dir);
     int found = mpg_read_session(path, &cfg, why, sizeof why);
     if (!found) return 0;
