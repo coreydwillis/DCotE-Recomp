@@ -272,7 +272,7 @@ static size_t mp_body(int kind)
     case MSG_ROSTER: return 1 + MP_MAX_PLAYERS * (1 + MP_NAME);
     case MSG_LEAVE: return 0;
     case MSG_PING: return 0;
-    case MSG_PONG: return 1 + MP_LEVEL;
+    case MSG_PONG: return 1 + MP_LEVEL + 1;
     case MSG_WORLD: case MSG_WORLD_SET: return 4 + 4 + 1 + MP_WORLD_BATCH * (1 + 4 + MP_KEY + 4);
     case MSG_WORLD_ACK: return 8;
     }
@@ -979,11 +979,12 @@ static void mp_update(MpNet *n, const MpState *state, uint32_t now)
             continue;
         if (kind == MSG_PING) {
             if (n->cfg.role == MP_HOST) {
-                uint8_t p[MP_HEADER + 1 + MP_LEVEL];
+                uint8_t p[MP_HEADER + 1 + MP_LEVEL + 1];
                 MpBuf w = { p, sizeof p, 0, 0 };
                 mp_header(n, &w, MSG_PONG, 0);
                 mp_put8(&w, (uint8_t)mp_players(n));
                 mp_putname(&w, n->cfg.level, MP_LEVEL);
+                mp_put8(&w, (uint8_t)(n->cfg.difficulty >= 1 && n->cfg.difficulty <= 4 ? n->cfg.difficulty : 0));
                 if (!w.bad)
                     mp_send(n, p, w.at, &from);
                 if (!mp_same_addr(&from, &n->last_pinger) || now - n->last_ping_log > 10000) {
