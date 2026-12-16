@@ -141,6 +141,9 @@ typedef struct {
                                                               0x4FD170), or 0 */
     void (*notice)(const char *text);   /* a line shown on the screen every frame until the next call; NULL clears it.
                                            Called only when the text changes. NULL op: nothing is shown */
+    int (*global_int)(const char *name, int32_t *value);   /* a script global (D_GetGlobalInt, on the scripts
+                                                              0x78CF00 by 0x488F00): 1 and its value when the level's
+                                                              scripts have set it, else 0. NULL op: no shared events */
 } MpGameOps;
 
 static const struct { const char *key, *script; } mpg_gates[] = {
@@ -153,6 +156,28 @@ static const struct { const char *name, *pickup; } mpg_story_items[] = {
     { "CULTISTS_MEETING_NOTES", NULL },
 };
 #define MPG_GATE_COUNT (sizeof mpg_gates / sizeof *mpg_gates)
+
+/* Events of a level that every player's game plays (#200). Each sets a script global as it starts, which is how a
+ * game sees that it happened here: the global goes from 0 to set. The others then run the same stock script, which
+ * sets it there too. once: shared the first time, and played once in each game; the world's value is the slot + 1 of
+ * the player whose game played it first. Otherwise a switch (the Yith door): the world holds its last value, and a
+ * game whose value differs runs the script, which turns it over. bring: the player is brought to the one who set it off
+ * first (the end of 01 House, whose cutscene is the player's own arms at the panel). In order: an event waits for the
+ * ones before it that the world has and this game hasn't played yet (the crystal goes in before the gate opens). */
+static const struct { const char *level, *global, *script; int once, bring; } mpg_events[] = {
+    /* the yard: the cultist runs round the corner, the police fire, a policeman is shot and time slows (HorrorSequence) */
+    { "01_HOUSE", "Gun_Battle_Started", "01_HOUSE/Corner_Cultist_Run.hfs", 1, 0 },
+    /* the autopsy room's button: the cultist on the table is electrocuted, and the crystal can be taken */
+    { "01_HOUSE", "nElectrocuting", "01_HOUSE/ActionNodeScripts/AutopsyRoom/Play_Autopsy_Cultist.hfs", 1, 0 },
+    /* the button of the door to the Yithian machine: opens and closes it */
+    { "01_HOUSE", "Yith_Door_Status", "01_HOUSE/ActionNodeScripts/AnimationControl/Yith_Door_Open.hfs", 0, 0 },
+    /* the crystal goes into the machine's slot */
+    { "01_HOUSE", "Crystal_Inserted", "01_HOUSE/ActionNodeScripts/Teleporter/UseCrystal.hfs", 1, 0 },
+    /* the machine's last button: the gate opens, its cutscene plays, and the next level loads */
+    { "01_HOUSE", "Yithian_Cutscene_Skip", "01_HOUSE/ActionNodeScripts/Teleporter/ActivateGate.hfs", 1, 1 },
+};
+#define MPG_EVENT_COUNT (sizeof mpg_events / sizeof *mpg_events)
+#define MPG_EVENT_SETTLE_MS 3000u     /* after a switch's script was run here: this long before its value is compared */
 #define MPG_ITEM_COUNT (sizeof mpg_story_items / sizeof *mpg_story_items)
 
 typedef struct {
@@ -232,6 +257,11 @@ typedef struct {
     struct MpDoor { uint32_t at; char name[MP_KEY]; uint32_t moved; int32_t last, locked; int seen_open; } doors[MPG_DOOR_MAX];
     uint8_t gate_done[MPG_GATE_COUNT], gate_script_started[MPG_GATE_COUNT];
     uint8_t item_held[MPG_ITEM_COUNT], pickup_hidden[MPG_ITEM_COUNT];
+    uint8_t event_done[MPG_EVENT_COUNT];        /* a once event: shared from here or played here, in this level */
+    int32_t event_last[MPG_EVENT_COUNT];        /* a switch: its value when last read here ... */
+    uint8_t event_read[MPG_EVENT_COUNT];        /* ... once it has been read in this level */
+    uint32_t event_settle[MPG_EVENT_COUNT];     /* a switch: its script was run here, and its value is left until then */
+    uint32_t last_events;
     int catchup_down;
     int catchup_next;           /* the slot that a catch-up tries first: the one after the player last caught up to */
     time_t started_at;
@@ -445,6 +475,9 @@ static void mpg_new_level(void)
     memset(mpg.gate_script_started, 0, sizeof mpg.gate_script_started);
     memset(mpg.item_held, 0, sizeof mpg.item_held);
     memset(mpg.pickup_hidden, 0, sizeof mpg.pickup_hidden);
+    memset(mpg.event_done, 0, sizeof mpg.event_done);
+    memset(mpg.event_settle, 0, sizeof mpg.event_settle);
+    memset(mpg.event_read, 0, sizeof mpg.event_read);
     mpg.objects_seen = 0;
 }
 
@@ -1390,6 +1423,93 @@ static void mpg_progress(uint32_t player, MpVec here, uint32_t now)
     }
 }
 
+/* A level's shared events (mpg_events, #200): what this game played goes to the others, and what another game played
+ * is played here. player is 0 while the player can't be moved or a script run here (no player, a menu, the game
+ * paused, dead): then only what happened here is shared. */
+static void mpg_events_frame(uint32_t player, uint32_t now)
+{
+    size_t i;
+    int ready, waiting = 0;
+    uint32_t death = player ? mpg.ops.rd32(player + MPG_CHAR_DEATH) : 0;
+    if (!mpg.ops.global_int || !mpg.ops.run_script || !mpg.level_now[0] || !mpg.level_since ||
+        now - mpg.level_since < MPG_SPAWN_MS || now - mpg.last_events < MPG_WORLD_MS || mpg.unloading)
+        return;
+    mpg.last_events = now;
+    ready = player && !mpg.ops.rd32(MPG_MENU_SHOWN) && !(mpg.ops.rd32(MPG_INPUT_PAUSED) & 0xff) &&
+            !(death && (mpg.ops.rd32(death) & 0xff));
+    for (i = 0; i < MPG_EVENT_COUNT; i++) {
+        char key[MP_KEY];
+        int32_t here = 0, world = 0;
+        int known;
+        if (strcmp(mpg.level_now, mpg_events[i].level))
+            continue;
+        snprintf(key, sizeof key, "%s/%s", mpg_events[i].level, mpg_events[i].global);
+        if (!mpg.ops.global_int(mpg_events[i].global, &here))
+            continue;   /* the level's scripts haven't set it up yet */
+        known = mp_world_value(&mpg.net, MP_W_INT, key, &world);
+        if (mpg_events[i].once) {
+            if (mpg.event_done[i])
+                continue;
+            if (here) {
+                mpg.event_done[i] = 1;
+                if (!known && mpg.net.slot >= 0) {
+                    mp_world_set(&mpg.net, MP_W_INT, key, mpg.net.slot + 1);
+                    mpg_say("event %s happened here: shared", key);
+                }
+                continue;
+            }
+            if (!known || world < 1 || world > MP_MAX_PLAYERS)
+                continue;
+            if (!ready || waiting) {
+                waiting = 1;
+                continue;
+            }
+            if (mpg_events[i].bring) {
+                MpVec target;
+                if (mpg_follow_position(world - 1, now, 1, &target) && mpg_move_player(target))
+                    mpg_say("brought the player to player %d for %s", world - 1, key);
+            }
+            if (!mpg.ops.run_script(mpg_events[i].script)) {
+                waiting = 1;
+                continue;
+            }
+            mpg.event_done[i] = 1;
+            mpg_say("event %s happened in player %d's game: played here", key, world - 1);
+            return;   /* one script a turn: the next waits for the game to take this one up */
+        }
+        /* a switch */
+        if (mpg.event_settle[i] && (int32_t)(now - mpg.event_settle[i]) < 0) {
+            mpg.event_last[i] = here;
+            mpg.event_read[i] = 1;
+            continue;
+        }
+        mpg.event_settle[i] = 0;
+        if (mpg.event_read[i] && here != mpg.event_last[i]) {
+            mpg.event_last[i] = here;
+            if (!known || world != here) {
+                mp_world_set(&mpg.net, MP_W_INT, key, here);
+                mpg_say("event %s turned to %ld here: shared", key, (long)here);
+            }
+            continue;
+        }
+        mpg.event_last[i] = here;
+        mpg.event_read[i] = 1;
+        if (!known || world == here)
+            continue;
+        if (!ready || waiting) {
+            waiting = 1;
+            continue;
+        }
+        if (!mpg.ops.run_script(mpg_events[i].script)) {
+            waiting = 1;
+            continue;
+        }
+        mpg.event_settle[i] = (now + MPG_EVENT_SETTLE_MS) ? now + MPG_EVENT_SETTLE_MS : 1;
+        mpg_say("event %s is %ld in another game and %ld here: turned here", key, (long)world, (long)here);
+        return;
+    }
+}
+
 /* ---- who joins and leaves ------------------------------------------------------------------- */
 
 /* A line for the screen for MPG_FLASH_MS, after any line still there (several players at once) */
@@ -1652,6 +1772,8 @@ static void mpg_frame(uint32_t now)
     if (state)
         mpg_follow_level(now);
     mpg_progress(state ? player : 0, mine.pos, now);
+    if (state)
+        mpg_events_frame(player, now);
     mpg_write_status(now, state != NULL);
     if (state && now - mpg.last_log >= 5000) {
         mpg.last_log = now;
