@@ -250,6 +250,43 @@ void rt_cocoa_notice(const char *text);   // cocoa32.m: over the picture; host_s
 /* The line the session shows (who joins and leaves, a host that doesn't answer, the main menu's wait) */
 static void m_notice(const char *text) { rt_cocoa_notice(text); }
 
+/* Calls a script function as a level script would (#230): a context of its own, where only the stack (+0xC, its
+   count at +0x8C) is read, with values from the scripts' own (0x5AE060 gives one, 0x5B16E0 copies a name into their
+   strings, 0x5AE0F0 takes the result back). The call goes through the dispatcher's patch, which leaves it alone. */
+#define MP_VM_VALUES 0x008AA554u
+static int m_vm_call(uint32_t id, const char *name, int count, const int32_t *numbers)
+{
+    static uint32_t scratch;   /* 0x000 the context, 0x100 the name, 0x180 a value to copy from */
+    size_t len = strlen(name);
+    uint32_t value, result, args[2];
+    int k;
+    if (count < 0 || count > 4 || len >= 0x80)
+        return 0;
+    if (!scratch && !(scratch = gcalloc(1, 0x200)))
+        return 0;
+    for (k = 0; k < 0x100; k += 4)
+        wr32(scratch + (uint32_t)k, 0);
+    for (k = 0; k <= (int)len; k++)
+        wr8(scratch + 0x100u + (uint32_t)k, (uint8_t)name[k]);
+    for (k = 0; k <= count; k++) {
+        value = call_this(0x005AE060u, MP_VM_VALUES, 0, NULL);
+        if (!value)
+            return 0;
+        wr8(scratch + 0x180u, k ? 2 : 3);
+        wr32(scratch + 0x181u, k ? (uint32_t)numbers[k - 1] : scratch + 0x100u);
+        args[0] = scratch + 0x180u;
+        call_this(0x005B16E0u, value, 1, args);
+        wr32(scratch + 0xCu + 4u * (uint32_t)k, value);
+    }
+    wr32(scratch + 0x8Cu, (uint32_t)count + 1);
+    args[0] = id;
+    args[1] = scratch;
+    result = call_this(0x00608BC0u, 0, 2, args);
+    if (result)
+        call_this(0x005AE0F0u, MP_VM_VALUES, 1, &result);
+    return 1;
+}
+
 int coc_mp_configure(void)
 {
     char path[1100], why[160] = "";
@@ -257,7 +294,7 @@ int coc_mp_configure(void)
     MpGameOps ops = { m_rd32, m_rdf, m_wrf, 0, m_create_model, m_add_character, m_activate, m_deactivate,
                       m_move_to, m_teleport, m_start_level, m_log, m_wake, m_fail, m_view, m_kill, m_door,
                       m_lock, m_inventory, m_hide_pickup, m_run_script, m_catchup_pressed, m_scene_object, m_teleport_player,
-                      m_find_object, m_notice, m_global_int, m_set_difficulty, m_hurt_player };
+                      m_find_object, m_notice, m_global_int, m_set_difficulty, m_hurt_player, m_vm_call };
     snprintf(path, sizeof path, "%s/multiplayer-session.txt", rt_game_dir);
     int found = mpg_read_session(path, &cfg, why, sizeof why);
     if (!found) return 0;
@@ -322,6 +359,36 @@ void I_coc_add_character(CPU *c)
     if (mp_guest_string((uint32_t)ARG(1), name, sizeof name) && mp_guest_string((uint32_t)ARG(2), script, sizeof script) &&
         mp_guest_string((uint32_t)ARG(3), model, sizeof model))
         mpg_character_added((int)(ARG(0) & 0xFF), name, script, model);
+}
+
+// argument i of a call's n: a value (a type byte, then 4 bytes) on the context's stack, the last argument on top
+static uint32_t mp_vm_arg(uint32_t ctx, int n, int i, int type)
+{
+    uint32_t count = rd32(ctx + 0x8Cu), value;
+    if (count < (uint32_t)n || count > 32)
+        return 0;
+    value = rd32(ctx + 0xCu + 4u * (count - (uint32_t)n + (uint32_t)i));
+    return value && rd8(value) == type ? value : 0;
+}
+
+// 0x608BC0 (number, script context): the script functions' dispatcher. The ones that set an object's state are shared
+// in every player's game (#230, mpg_world_command).
+void I_coc_vm_dispatch(CPU *c)
+{
+    char name[MP_KEY], script[260];
+    uint32_t id = (uint32_t)ARG(0), ctx = (uint32_t)ARG(1), text, a, b, so;
+    int shape, n;
+    if (!mpg.on || mpg.wc_applying || !ctx || !(shape = mpg_world_command_shape(id)))
+        return;
+    n = shape == MPG_WC_NAME_TWO ? 3 : 2;
+    text = mp_vm_arg(ctx, n, 0, 3);
+    a = mp_vm_arg(ctx, n, 1, 2);
+    b = n == 3 ? mp_vm_arg(ctx, n, 2, 2) : a;
+    if (!text || !a || !b || !mp_guest_string(rd32(text + 1), name, sizeof name))
+        return;
+    so = rd32(ctx + 0xBCu);
+    mpg_world_command(id, so && mp_guest_string(so, script, sizeof script) ? script : NULL, name, (int32_t)rd32(a + 1),
+                      (int32_t)rd32(b + 1), now_ms());
 }
 
 void coc_mp_frame(void)
