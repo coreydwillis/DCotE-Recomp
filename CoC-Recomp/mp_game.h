@@ -38,6 +38,12 @@
                                          of number to object, both MSVC std::map (the head at +4, its root at head+4) */
 #define MPG_DOOR_VTABLE 0x006908B0u   /* a door that opens (not a fake one): +0xA4 is 0 closed, 1 open, other values moving */
 #define MPG_DOOR_STATE 0xA4u
+#define MPG_DOOR_LOCK_OBJECT 0x24u
+#define MPG_DOOR_LOCK_BYTE 8u
+#define MPG_INPUT_PAUSED 0x0079CDA0u  /* timer 8's paused byte */
+#define MPG_SCENE_ANIMATION 0x0A
+#define MPG_SCENE_STATIC 0x0C
+#define MPG_SCENE_PLANAR 0x25
 #define MPG_DOOR_MAX 64
 #define MPG_DOOR_SCAN_MS 10000u       /* how often the level's doors are listed again */
 #define MPG_CHAR_ID 0x48u
@@ -98,7 +104,26 @@ typedef struct {
     void (*kill)(uint32_t character);   /* as the script function Kill: CoCCharacterDeath (0x59B240) on its death state */
     void (*door)(uint32_t door, int open);   /* as SetDoorOpen (0x5F5D30): the door's +0x50 (open) or +0x54 (close),
                                                 at once, with no script to wake */
+    void (*lock)(uint32_t door, int locked);
+    int (*inventory)(const char *name, int change);   /* query with 0; grant one with 1; remove all with -1 */
+    int (*hide_pickup)(const char *name);
+    int (*run_script)(const char *path);
+    int (*catchup_pressed)(void);
+    void (*scene_object)(int type, const char *name);
+    int (*teleport_player)(uint32_t point); /* player/camera movement, separate from the AI mover */
 } MpGameOps;
+
+static const struct { const char *key, *script; } mpg_gates[] = {
+    { "01_HOUSE/HOUSE_BACKDOOR_01", "01_HOUSE/MultipleLaunch/SlamShoot.hfs" },
+    { "01_HOUSE/HOUSE_INTERIOR_TRAPDOOR_01", "01_HOUSE/MultipleLaunch/ClockScreamLock.hfs" },
+};
+static const struct { const char *name, *pickup; } mpg_story_items[] = {
+    { "HOUSESTUDYKEY", "COPPER_STUDY_KEY" },
+    { "HOUSELIBRARYKEY", "BRONZE_LIBRARY_KEY" },
+    { "CULTISTS_MEETING_NOTES", NULL },
+};
+#define MPG_GATE_COUNT (sizeof mpg_gates / sizeof *mpg_gates)
+#define MPG_ITEM_COUNT (sizeof mpg_story_items / sizeof *mpg_story_items)
 
 typedef struct {
     int32_t id;         /* -1: none */
@@ -136,7 +161,13 @@ typedef struct {
     uint32_t last_log;
     uint32_t last_world;                     /* when the shared world was last compared with the game */
     uint32_t kill_tried[MPG_CHAR_COUNT];     /* when a character the world says is dead was last killed here */
-    struct { uint32_t at; char name[MP_KEY]; uint32_t moved; int32_t last; } doors[MPG_DOOR_MAX];   /* last: -1 unseen */
+    struct MpDoor { uint32_t at; char name[MP_KEY]; uint32_t moved; int32_t last, locked; int seen_open; } doors[MPG_DOOR_MAX];
+    uint8_t gate_done[MPG_GATE_COUNT], gate_script_started[MPG_GATE_COUNT];
+    uint8_t item_held[MPG_ITEM_COUNT], pickup_hidden[MPG_ITEM_COUNT];
+    int catchup_down;
+    int catchup_next;           /* the slot that a catch-up tries first: the one after the player last caught up to */
+    time_t started_at;
+    uint32_t last_catchup_poll;
     int door_count;
     uint32_t door_scan;
     uint32_t last_seen;         /* when the player was last in a level */
@@ -252,6 +283,7 @@ static int mpg_begin(const MpGameOps *ops, const MpConfig *cfg)
     int i;
     memset(&mpg, 0, sizeof mpg);
     mpg.ops = *ops;
+    mpg.started_at = time(NULL);
     for (i = 0; i < MP_MAX_PLAYERS; i++)
         mpg.remote[i].id = -1;
     mpg_say("multiplayer, protocol version %d: %s as %s, level %s", MP_VERSION,
@@ -315,6 +347,10 @@ static void mpg_new_level(void)
     memset(mpg.kill_tried, 0, sizeof mpg.kill_tried);
     mpg.door_count = 0;
     mpg.door_scan = 0;
+    memset(mpg.gate_done, 0, sizeof mpg.gate_done);
+    memset(mpg.gate_script_started, 0, sizeof mpg.gate_script_started);
+    memset(mpg.item_held, 0, sizeof mpg.item_held);
+    memset(mpg.pickup_hidden, 0, sizeof mpg.pickup_hidden);
 }
 
 /* The size the game gives a pool of animation objects for this level (the level's StaticPools: 96 HfSkeletonAnimPlayer
@@ -591,13 +627,8 @@ static void mpg_scan_doors(void)
 {
     uint32_t map = mpg.ops.rd32(MPG_DOBS + 0xC), head = map ? mpg.ops.rd32(map + 4) : 0, stack[96];
     int top = 0, visited = 0, before = mpg.door_count;
-    static struct { uint32_t at, moved; int32_t last; } old[MPG_DOOR_MAX];
-    for (top = 0; top < before; top++) {
-        old[top].at = mpg.doors[top].at;
-        old[top].moved = mpg.doors[top].moved;
-        old[top].last = mpg.doors[top].last;
-    }
-    top = 0;
+    static struct MpDoor old[MPG_DOOR_MAX];
+    memcpy(old, mpg.doors, (size_t)before * sizeof *old);
     mpg.door_count = 0;
     if (!head)
         return;
@@ -620,14 +651,81 @@ static void mpg_scan_doors(void)
                 mpg.doors[mpg.door_count].at = dob;
                 mpg.doors[mpg.door_count].moved = 0;
                 mpg.doors[mpg.door_count].last = -1;
+                mpg.doors[mpg.door_count].locked = -1;
+                mpg.doors[mpg.door_count].seen_open = 0;
                 for (k = 0; k < before; k++)   /* a door listed before keeps what was seen of it */
                     if (old[k].at == dob) {
                         mpg.doors[mpg.door_count].moved = old[k].moved;
                         mpg.doors[mpg.door_count].last = old[k].last;
+                        mpg.doors[mpg.door_count].locked = old[k].locked;
+                        mpg.doors[mpg.door_count].seen_open = old[k].seen_open;
                     }
                 mpg.door_count++;
             }
         }
+    }
+}
+
+static void mpg_world_lock(struct MpDoor *door)
+{
+    uint32_t lock = mpg.ops.rd32(door->at + MPG_DOOR_LOCK_OBJECT);
+    int32_t want, locked;
+    int known;
+    size_t i;
+    if (!lock || !mpg.ops.lock)
+        return;
+    locked = (mpg.ops.rd32(lock + MPG_DOOR_LOCK_BYTE) & 0xff) != 0;
+    known = mp_world_value(&mpg.net, MP_W_LOCK, door->name, &want);
+    if (door->locked >= 0 && door->locked != locked) {
+        if (!known || want != locked)
+            mp_world_set(&mpg.net, MP_W_LOCK, door->name, locked);
+        if (locked && door->seen_open && mpg.net.slot >= 0)
+            for (i = 0; i < MPG_GATE_COUNT; i++)
+                if (!mpg.gate_done[i] && !strcmp(door->name, mpg_gates[i].key)) {
+                    int32_t source;
+                    if (!mp_world_value(&mpg.net, MP_W_GATE, door->name, &source))
+                        mp_world_set(&mpg.net, MP_W_GATE, door->name, mpg.net.slot + 1);
+                    mpg.gate_done[i] = 1;
+                }
+    } else if (known && want != locked) {
+        mpg.ops.lock(door->at, want);
+        locked = want;
+    } else if (!known && mpg.net.cfg.role == MP_HOST) {
+        mp_world_set(&mpg.net, MP_W_LOCK, door->name, locked);
+    }
+    door->locked = locked;
+}
+
+static void mpg_world_items(void)
+{
+    size_t i;
+    if (!mpg.ops.inventory || strcmp(mpg.net.cfg.level, "01_HOUSE"))
+        return;
+    for (i = 0; i < MPG_ITEM_COUNT; i++) {
+        const char *name = mpg_story_items[i].name;
+        char key[MP_KEY];
+        int32_t value;
+        int held = mpg.ops.inventory(name, 0);
+        if (held < 0)
+            continue;
+        snprintf(key, sizeof key, "01_HOUSE/%s", name);
+        if (mp_world_value(&mpg.net, MP_W_SPENT, key, &value)) {
+            if (held)
+                mpg.ops.inventory(name, -1);
+        } else if (held) {
+            mpg.item_held[i] = 1;
+            mp_world_set(&mpg.net, MP_W_ITEM, key, 1);
+        } else if (mpg.item_held[i]) {
+            mp_world_set(&mpg.net, MP_W_SPENT, key, 1);
+        } else if (mp_world_value(&mpg.net, MP_W_ITEM, key, &value)) {
+            if (mpg.ops.inventory(name, 1) > 0) {
+                mpg.item_held[i] = 1;
+                mpg_say("shared story item: %s", name);
+            }
+        }
+        if (mpg_story_items[i].pickup && !mpg.pickup_hidden[i] && mpg.ops.hide_pickup &&
+            (mp_world_value(&mpg.net, MP_W_ITEM, key, &value) || mp_world_value(&mpg.net, MP_W_SPENT, key, &value)))
+            mpg.pickup_hidden[i] = (uint8_t)mpg.ops.hide_pickup(mpg_story_items[i].pickup);
     }
 }
 
@@ -648,6 +746,9 @@ static void mpg_world_doors(uint32_t now)
         uint32_t state = mpg.ops.rd32(mpg.doors[i].at + MPG_DOOR_STATE);
         int32_t want;
         int known = mp_world_value(&mpg.net, MP_W_DOOR, mpg.doors[i].name, &want);
+        if (state == 1)
+            mpg.doors[i].seen_open = 1;
+        mpg_world_lock(&mpg.doors[i]);
         if (state > 1 || (mpg.doors[i].moved && now - mpg.doors[i].moved < 1000))
             continue;
         if (mpg.doors[i].last >= 0 && (int32_t)state != mpg.doors[i].last) {
@@ -678,6 +779,7 @@ static void mpg_world(uint32_t now)
         return;
     mpg.last_world = now;
     mpg_world_doors(now);
+    mpg_world_items();
     for (i = 0; i < MPG_CHAR_COUNT; i++) {
         char key[MP_KEY];
         uint32_t c = mpg_char(i), death;
@@ -735,6 +837,155 @@ static void mpg_write_status(uint32_t now, int in_level)
         else if (mpg.net.peers[i].used)
             fprintf(f, "player%d=%s\n", i, mpg.net.peers[i].name);
     fclose(f);
+}
+
+/* Use a recently occupied position. Prefer a footprint just behind the other player over an offset
+ * that could land inside a wall. Avoid sending someone after a player in mid-fall. */
+static int mpg_follow_position(int slot, uint32_t now, int use_footprint, MpVec *target)
+{
+    MpPeer *peer;
+    const MpState *last;
+    int i;
+    if (slot < 0 || slot >= MP_MAX_PLAYERS || slot == mpg.net.slot)
+        return 0;
+    peer = &mpg.net.peers[slot];
+    if (!peer->used || !peer->states || now - peer->came > 1250)
+        return 0;
+    last = &peer->s[peer->states - 1];
+    if (!mpg_placed(last->pos) || fabsf(last->vel.z) > 90.0f)
+        return 0;
+    *target = last->pos;
+    if (!use_footprint)
+        return 1;
+    for (i = peer->states - 2; i >= 0; i--) {
+        const MpState *sample = &peer->s[i];
+        float d = mpg_distance(last->pos, sample->pos);
+        if (last->time - sample->time > 800)
+            break;
+        if (d >= 65.0f && d <= 150.0f && fabsf(last->pos.z - sample->pos.z) < 40.0f &&
+            fabsf(sample->vel.z) <= 90.0f && mpg_placed(sample->pos)) {
+            *target = sample->pos;
+            break;
+        }
+    }
+    return 1;
+}
+
+/* The stock collapse also pushes Jack down the stairs. Replay the lasting effects
+ * on the other copy without reissuing that force to a player being teleported. */
+static void mpg_collapse_stairs(void)
+{
+    int i;
+    char name[40];
+    if (!mpg.ops.scene_object)
+        return;
+    mpg.ops.scene_object(MPG_SCENE_PLANAR, "COLLAPSE_STAIRS");
+    mpg.ops.scene_object(MPG_SCENE_ANIMATION, "STEPS_COLLAPSING");
+    for (i = 1; i <= 10; i++) {
+        snprintf(name, sizeof name, "STATIC_PHYSICS_NON_BROKEN_STAIR_%02d", i);
+        mpg.ops.scene_object(MPG_SCENE_STATIC, name);
+    }
+}
+
+static int mpg_launcher_catchup(uint32_t now)
+{
+    char path[sizeof mpg.status_path];
+    const char *suffix = "multiplayer-status.txt";
+    size_t length = strlen(mpg.status_path), suffix_length = strlen(suffix);
+    FILE *f;
+    long long requested = 0;
+    time_t seconds;
+    if (now - mpg.last_catchup_poll < 200 || length < suffix_length ||
+        strcmp(mpg.status_path + length - suffix_length, suffix))
+        return 0;
+    mpg.last_catchup_poll = now;
+    if (snprintf(path, sizeof path, "%.*smultiplayer-catchup.txt",
+                 (int)(length - suffix_length), mpg.status_path) >= (int)sizeof path)
+        return 0;
+    f = fopen(path, "r");
+    if (!f)
+        return 0;
+    if (fscanf(f, "%lld", &requested) != 1)
+        requested = 0;
+    fclose(f);
+    remove(path);
+    seconds = time(NULL);
+    return requested >= (long long)mpg.started_at && requested <= (long long)seconds &&
+           (long long)seconds - requested <= 30;
+}
+
+static int mpg_move_player(MpVec target)
+{
+    if (!mpg.ops.teleport_player)
+        return 0;
+    mpg_point(target);
+    return mpg.ops.teleport_player(mpg.ops.point);
+}
+
+/* The player to catch up to: from catchup_next on, in slot order, the first other player whose position is fresh and
+ * usable. So the first catch-up of a guest goes to the host, the host's goes to the first guest, and with more players
+ * each catch-up goes on to the next. -1 for nobody. */
+static int mpg_catchup_target(uint32_t now, MpVec *target)
+{
+    int k;
+    for (k = 0; k < MP_MAX_PLAYERS; k++) {
+        int slot = (mpg.catchup_next + k) % MP_MAX_PLAYERS;
+        if (slot != mpg.net.slot && mpg_follow_position(slot, now, 1, target)) {
+            mpg.catchup_next = (slot + 1) % MP_MAX_PLAYERS;
+            return slot;
+        }
+    }
+    return -1;
+}
+
+static void mpg_progress(uint32_t player, MpVec here, uint32_t now)
+{
+    int pressed = mpg.ops.catchup_pressed && mpg.ops.catchup_pressed();
+    int request = pressed && !mpg.catchup_down && mpg.net.slot >= 0;
+    uint32_t death = player ? mpg.ops.rd32(player + MPG_CHAR_DEATH) : 0;
+    MpVec target;
+    size_t i;
+    mpg.catchup_down = pressed;
+    if (!player || !mpg.level_since || now - mpg.level_since < MPG_SPAWN_MS ||
+        mpg.ops.rd32(MPG_MENU_SHOWN) || (mpg.ops.rd32(MPG_INPUT_PAUSED) & 0xff) ||
+        (death && (mpg.ops.rd32(death) & 0xff)) || strcmp(mpg.net.cfg.level, "01_HOUSE"))
+        return;
+    for (i = 0; i < MPG_GATE_COUNT; i++) {
+        int32_t source;
+        int behind;
+        if (mpg.gate_done[i] || !mpg.ops.run_script ||
+            !mp_world_value(&mpg.net, MP_W_GATE, mpg_gates[i].key, &source) ||
+            !mpg_follow_position(source - 1, now, 0, &target))
+            continue;
+        /* The hatch passage is a floor change. Outside the first door and inside its corridor are on the same floor. */
+        if (i == 1 && target.z >= -400.0f)
+            continue;
+        behind = i == 1 ? here.z > -400.0f : mpg_distance(here, target) > 1.0f;
+        if (!mpg.gate_script_started[i]) {
+            if (!mpg.ops.run_script(mpg_gates[i].script))
+                continue;
+            mpg.gate_script_started[i] = 1;
+            if (i == 1)
+                mpg_collapse_stairs();
+        }
+        if (behind && !mpg_move_player(target))
+            continue;
+        mpg.gate_done[i] = 1;
+        mpg_say("applied shared barrier %s%s", mpg_gates[i].key, behind ? " and brought the player through" : "");
+        return;
+    }
+    /* Catch up: any player, host or guest, can go to where another player is, past a door that closed behind them */
+    if (mpg_launcher_catchup(now))
+        request = 1;
+    if (request && mpg.net.slot >= 0) {
+        int to = mpg_catchup_target(now, &target);
+        if (to < 0)
+            mpg_say("catch-up: no other player is in the level and standing on the ground just now");
+        else if (mpg_move_player(target))
+            mpg_say("caught up to player %d (%s) at %.0f %.0f %.0f", to, mpg.net.peers[to].name, target.x, target.y, target.z);
+        else
+            mpg_say("catch-up to player %d: the game can't move the player just now", to);
+    }
 }
 
 /* ---- each frame ------------------------------------------------------------------------------ */
@@ -830,6 +1081,7 @@ static void mpg_frame(uint32_t now)
     mp_update(&mpg.net, state, now);
     if (state)
         mpg_world(now);
+    mpg_progress(state ? player : 0, mine.pos, now);
     mpg_write_status(now, state != NULL);
     if (state && now - mpg.last_log >= 5000) {
         mpg.last_log = now;
