@@ -7,6 +7,7 @@
 
 void rt_init(const char *image_path);
 void rt_run(void);
+void rt_cocoa_notice(const char *text);
 
 static void progress(void *ctx, double done) { (void)ctx; fprintf(stderr, "converting: %d%%\n", (int)(done * 100)); }
 
@@ -31,6 +32,7 @@ int main(int argc, char **argv) {
     snprintf(rt_data_dir, sizeof rt_data_dir, "%s/data-folder", rt_game_dir);
     mkdir(rt_data_dir, 0755);
     d3d9_enh_ui_vs("Test.vsh", 95);
+    rt_cocoa_notice("Test");   // drawn over every picture (guest.c, graphics_notice)
     rt_init(exe);
     rt_run();
     return 0;

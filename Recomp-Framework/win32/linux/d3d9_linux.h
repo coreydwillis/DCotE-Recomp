@@ -108,7 +108,7 @@ uint32_t m_CreateDevice(CPU *c, ComObj *self, const ComMethod *m) {
     // DXVK makes its own threads, and the game's float settings are in its CPU state, not in the processor
     HRESULT hr = d->CreateDevice(M(1), (D3DDEVTYPE)M(2), host_window(M(3)), M(4) | D3DCREATE_FPU_PRESERVE, &pp, &dev);
     wr32(M(6), SUCCEEDED(hr) ? wrap(dev, 'd') : 0);
-    if (SUCCEEDED(hr)) { pp_to_guest(M(5), &pp); ramp_reset(); }
+    if (SUCCEEDED(hr)) { pp_to_guest(M(5), &pp); ramp_reset(); notice_release(); }
     else rt_log("[d3d9] CreateDevice failed (0x%x)", (unsigned)hr);
     return (uint32_t)hr;
 }
@@ -117,6 +117,7 @@ uint32_t m_Reset(CPU *c, ComObj *self, const ComMethod *m) {
     D3DPRESENT_PARAMETERS pp = {};
     pp_to_host(M(1), screen.pp[7], &pp);
     ramp_release();
+    notice_release();
     HRESULT hr = device_of(self)->Reset(&pp);
     if (SUCCEEDED(hr)) pp_to_guest(M(1), &pp);
     else rt_log("[d3d9] Reset failed (0x%x)", (unsigned)hr);
@@ -137,6 +138,7 @@ bool picture_place(uint32_t hwnd, RECT *r) {
 }
 uint32_t m_Present(CPU *c, ComObj *self, const ComMethod *m) {
     ramp_apply(device_of(self));
+    notice_apply(device_of(self));
     RECT place;
     const RECT *to = (const RECT *)gp(M(2));
     if (!to && picture_place(M(3), &place)) to = &place;
