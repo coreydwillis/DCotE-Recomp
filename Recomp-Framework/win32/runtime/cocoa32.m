@@ -416,6 +416,44 @@ void rt_cocoa_layer_edr(void *layer_ref, int on, int refresh_only) {
 float rt_cocoa_edr_potential(void) { float h; __atomic_load(&edr_potential, &h, __ATOMIC_RELAXED); return h < 1.0f ? 1.0f : h; }
 float rt_cocoa_edr_headroom(void) { float h; __atomic_load(&edr_headroom, &h, __ATOMIC_RELAXED); return h < 1.0f ? 1.0f : h; }
 
+// A line of text over the game's picture, centered at the bottom of each window: the multiplayer line (ops.notice in
+// CoC-Recomp's mp_game.h). NULL or "" takes it away. Clicks go through it to the game.
+@interface RtNotice : NSTextField
+@end
+@implementation RtNotice
+- (NSView *)hitTest:(NSPoint)p { (void)p; return nil; }
+@end
+void rt_cocoa_notice(const char *text) {
+    NSString *t = text && text[0] ? ([NSString stringWithUTF8String:text] ?: @"") : @"";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (NSWindow *win in windows.allValues) {
+            NSView *v = win.contentView;
+            RtNotice *n = objc_getAssociatedObject(win, "rtnotice");
+            if (!t.length) { n.hidden = YES; continue; }
+            if (!n && v) {
+                n = [RtNotice wrappingLabelWithString:@""];
+                n.font = [NSFont systemFontOfSize:18 weight:NSFontWeightMedium];
+                n.textColor = NSColor.whiteColor;
+                n.alignment = NSTextAlignmentCenter;
+                n.drawsBackground = YES;
+                n.backgroundColor = [NSColor colorWithWhite:0 alpha:0.63];
+                n.selectable = NO;
+                n.translatesAutoresizingMaskIntoConstraints = NO;
+                [v addSubview:n];
+                [NSLayoutConstraint activateConstraints:@[
+                    [n.centerXAnchor constraintEqualToAnchor:v.centerXAnchor],
+                    [n.bottomAnchor constraintEqualToAnchor:v.bottomAnchor constant:-28],
+                    [n.widthAnchor constraintLessThanOrEqualToAnchor:v.widthAnchor multiplier:0.8],
+                ]];
+                objc_setAssociatedObject(win, "rtnotice", n, OBJC_ASSOCIATION_RETAIN);
+            }
+            n.stringValue = t;
+            n.preferredMaxLayoutWidth = v.bounds.size.width * 0.8;
+            n.hidden = NO;
+        }
+    });
+}
+
 void rt_cocoa_set_title(uint32_t hwnd, const char *title) {
     NSString *t = [NSString stringWithUTF8String:title] ?: @"";
     dispatch_async(dispatch_get_main_queue(), ^{ windows[@(hwnd)].title = t; });
