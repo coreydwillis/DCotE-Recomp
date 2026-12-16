@@ -73,6 +73,9 @@
 
 #define MPG_LEVEL 48                  /* the longest level name, with its end: MISC03_ASYLUM_CUTSCENE_FEDS is 27 */
 #define MPG_SPAWN_MS 1500u            /* in the level this long before the others appear */
+#define MPG_FOLLOW_MS 15000u          /* another player has gone on to a level, and this player has been in this one, this
+                                         long: this game goes there too (#201) */
+#define MPG_VISITED 24                /* levels kept that this player has been in */
 #define MPG_SETTLE_MS 1500u           /* after a level went away: the player in the next one this long before it counts */
 #define MPG_UNLOAD_MS 20000u          /* after a level went away: at most this long before the next one counts anyway */
 #define MPG_FILE_GRACE_MS 3000u       /* a level file opened this soon after the player appeared is that level's own */
@@ -196,6 +199,10 @@ typedef struct {
     uint32_t unload_root;       /* the name map's root when it began to go away */
     int32_t unload_ids[MP_MAX_PLAYERS];   /* the other players' characters when it began to go away */
     MpRemote remote[MP_MAX_PLAYERS];
+    char visited[MPG_VISITED][MPG_LEVEL];   /* the levels this player has been in this session (#201) */
+    int visited_count;
+    char follow_level[MPG_LEVEL];   /* a level another player went on to, that this game will go to; "" none */
+    uint32_t follow_seen;           /* when that was first seen */
     MpVec last_pos;
     uint32_t last_pos_time;
     MpVec vel;
@@ -1378,6 +1385,72 @@ static void mpg_flash(const char *text, uint32_t now)
 /* Compares the players with the last frame's. Once the level has started, a player who joins or leaves, the host who
  * stops answering and the host who answers again are said on the screen. While the host doesn't answer, a joining
  * player forgets everyone; they aren't said to leave, and when the host answers again only real changes are said. */
+/* ---- the next level, together (#201) ---------------------------------------------------------- */
+
+static int mpg_visited(const char *level)
+{
+    int i;
+    for (i = 0; i < mpg.visited_count; i++)
+        if (!strcmp(mpg.visited[i], level))
+            return 1;
+    return 0;
+}
+
+static void mpg_visit(const char *level)
+{
+    if (!level[0] || mpg_visited(level))
+        return;
+    if (mpg.visited_count == MPG_VISITED) {   /* the oldest goes */
+        memmove(mpg.visited[0], mpg.visited[1], sizeof mpg.visited - sizeof mpg.visited[0]);
+        mpg.visited_count--;
+    }
+    snprintf(mpg.visited[mpg.visited_count++], MPG_LEVEL, "%s", level);
+}
+
+/* One player goes on to the next level (in 01 House, the one who uses the crystal), and the others stay where they
+ * are. Each level a player goes on to is shared (MP_W_LEVEL); a game still in a level it has been in for
+ * MPG_FOLLOW_MS, MPG_FOLLOW_MS after another player went on to a level this player hasn't been in, starts that level
+ * the way the session's first level starts (ops.start_level). Waiting lets a game that is on its way there by itself,
+ * through the same cutscene, get there first. Only levels this player hasn't been in are followed: never back. */
+static void mpg_follow_level(uint32_t now)
+{
+    int i;
+    int32_t have;
+    const char *next = NULL;
+    if (mpg.level_now[0] && !mpg_visited(mpg.level_now)) {
+        mpg_visit(mpg.level_now);
+        if (mpg.level_changed && !mp_world_value(&mpg.net, MP_W_LEVEL, mpg.level_now, &have)) {
+            mpg_say("this player went on to %s: shared, for the others to follow", mpg.level_now);
+            mp_world_set(&mpg.net, MP_W_LEVEL, mpg.level_now, mpg.net.slot + 1);
+        }
+    }
+    if (!mpg.ops.start_level || mpg.net.slot < 0)
+        return;
+    for (i = 0; i < mpg.net.world.count && !next; i++) {
+        const MpWorldEntry *e = &mpg.net.world.e[i];
+        if (e->type == MP_W_LEVEL && e->value != mpg.net.slot + 1 && mpg_level_name_ok(e->key) && !mpg_visited(e->key))
+            next = e->key;
+    }
+    if (!next) {
+        mpg.follow_level[0] = 0;
+        return;
+    }
+    if (strcmp(next, mpg.follow_level)) {
+        snprintf(mpg.follow_level, sizeof mpg.follow_level, "%s", next);
+        mpg.follow_seen = now ? now : 1;
+        mpg_say("another player went on to %s: this game goes there too in %u seconds, unless it gets there first",
+                next, MPG_FOLLOW_MS / 1000u);
+        return;
+    }
+    if (now - mpg.follow_seen < MPG_FOLLOW_MS || !mpg.level_since || now - mpg.level_since < MPG_FOLLOW_MS)
+        return;
+    mpg_say("going on to %s, where another player is", next);
+    mpg_flash("Going on to the next level with the other player", now);
+    mpg_visit(next);   /* once: if the game doesn't go there, it isn't asked again */
+    mpg.follow_level[0] = 0;
+    mpg.ops.start_level(next);
+}
+
 static void mpg_players(uint32_t now)
 {
     char text[MP_NAME + 64];
@@ -1554,6 +1627,8 @@ static void mpg_frame(uint32_t now)
         mpg_world(now);
     if (mpg.unloading)
         state = NULL;   /* the world found the level going away: nobody is made again in it */
+    if (state)
+        mpg_follow_level(now);
     mpg_progress(state ? player : 0, mine.pos, now);
     mpg_write_status(now, state != NULL);
     if (state && now - mpg.last_log >= 5000) {
