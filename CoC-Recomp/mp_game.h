@@ -94,6 +94,12 @@
 #define MPG_REMAKE_MS 10000u          /* a character the game keeps putting back is made again at most this often */
 #define MPG_REMAKES 4                 /* and at most this many times in a level */
 #define MPG_RETRY_TELEPORT_MS 2000u   /* after a teleport the game undid: the next try this much later */
+#define MPG_UNDONE_REMAKE 3           /* this many undone teleports in a row before the character is made again: two came
+                                         in 2 seconds while the other player walked in a cutscene, and the remake crashed
+                                         this game */
+#define MPG_GONE_WAIT_MS 2000u        /* a character taken out: the new one at least this much later, once the old one is
+                                         gone from the game's list */
+#define MPG_GONE_MAX_MS 10000u        /* and at most this much later if the old one stays on the list */
 #define MPG_STUCK_MS 3000u            /* no nearer in this long, and further than MPG_STUCK: teleport */
 #define MPG_STUCK 150.0f
 #define MPG_CLOSE_STILL 60.0f         /* the player stands: nearer than this, the character stays where it is */
@@ -172,6 +178,9 @@ typedef struct {
     uint32_t tp_next;   /* no teleport before this time */
     uint32_t remade_at;
     int remakes;
+    /* a character taken out to be made again: the new one waits until the game has let go of it (MPG_GONE_WAIT_MS) */
+    int32_t gone_id;
+    uint32_t gone_at;   /* 0: nothing to wait for */
 } MpRemote;
 
 typedef struct {
@@ -423,6 +432,7 @@ static void mpg_new_level(void)
         mpg.remote[i].tp_next = 0;
         mpg.remote[i].remade_at = 0;
         mpg.remote[i].remakes = 0;
+        mpg.remote[i].gone_at = 0;
     }
     mpg.level_since = 0;
     mpg.level_count++;
@@ -604,6 +614,10 @@ static void mpg_spawn(int slot, MpVec at, uint32_t now)
     /* a model name per level and player: the game adds a model for every CreateModel */
     snprintf(model, sizeof model, "MpModel%d_%d", slot, mpg.level_count);
     snprintf(name, sizeof name, "MpPlayer%d_%d", slot, mpg.level_count);
+    if (r->remakes) {   /* names of its own: the one taken out may still be on the game's list under the old one */
+        snprintf(model, sizeof model, "MpModel%d_%d_%d", slot, mpg.level_count, r->remakes);
+        snprintf(name, sizeof name, "MpPlayer%d_%d_%d", slot, mpg.level_count, r->remakes);
+    }
     if (r->model_made && mpg.ops.rd32(MPG_MODEL_COUNT) < r->model_count) {
         mpg_say("player %d: the level's models were cleared, making the model again", slot);
         r->model_made = 0;
@@ -715,15 +729,23 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
             if (r->tp_undone <= 3 || r->tp_undone % 10 == 0)
                 mpg_say("player %d: the game put the character back at %.0f %.0f %.0f after a teleport to %.0f %.0f %.0f "
                         "(%d in a row)", slot, here.x, here.y, here.z, r->tp_to.x, r->tp_to.y, r->tp_to.z, r->tp_undone);
-            if (r->tp_undone >= 2 && r->remakes < MPG_REMAKES &&
+            if (r->tp_undone >= MPG_UNDONE_REMAKE && r->remakes < MPG_REMAKES &&
                 (!r->remade_at || now - r->remade_at >= MPG_REMAKE_MS)) {
                 mpg_say("player %d: making the character again where that player is", slot);
                 r->remakes++;
                 r->remade_at = now;
                 r->tp_undone = 0;
+                if (r->walking) {   /* no walk left running on a character that is taken out */
+                    mpg_point(here);
+                    mpg.ops.move_to(mover, mpg.ops.point, 0);
+                    r->walking = 0;
+                }
                 mpg.ops.deactivate(r->id);
+                r->model_made = 0;   /* the model went with it: the new character on the old one crashed (#219) */
+                r->gone_id = r->id;
+                r->gone_at = now ? now : 1;
                 r->id = -1;
-                r->retry = now;
+                r->retry = now + MPG_GONE_WAIT_MS;
                 return;
             }
         } else if (r->tp_undone) {
@@ -1673,6 +1695,14 @@ static void mpg_frame(uint32_t now)
             continue;
         }
         if (r->id < 0) {
+            if (r->gone_at && mpg_find(r->gone_id) && now - r->gone_at < MPG_GONE_MAX_MS)
+                continue;   /* the game still has the character that was taken out */
+            if (r->gone_at && (int32_t)(now - r->retry) >= 0) {
+                if (mpg_find(r->gone_id))
+                    mpg_say("player %d: the old character is still there after %u seconds: making the new one anyway",
+                            i, MPG_GONE_MAX_MS / 1000u);
+                r->gone_at = 0;
+            }
             if ((int32_t)(now - r->retry) >= 0 && mpg_placed(s.pos))
                 mpg_spawn(i, s.pos, now);
         } else {
