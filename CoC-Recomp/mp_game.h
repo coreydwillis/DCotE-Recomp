@@ -86,6 +86,11 @@
 #define MPG_REORDER_MS 1000u          /* the same order again this often, in case the game dropped it */
 #define MPG_REORDER_DIST 120.0f       /* a new order when the player has gone this far from the last one */
 #define MPG_LEAD 0.6f                 /* seconds ahead of the player that an order aims */
+#define MPG_HOLD_MS 300u              /* this long after a teleport: did the character stay where it was put? (#199) */
+#define MPG_UNDONE_NEAR 100.0f        /* back within this of where it was before the teleport: the game undid it */
+#define MPG_REMAKE_MS 10000u          /* a character the game keeps putting back is made again at most this often */
+#define MPG_REMAKES 4                 /* and at most this many times in a level */
+#define MPG_RETRY_TELEPORT_MS 2000u   /* after a teleport the game undid: the next try this much later */
 #define MPG_STUCK_MS 3000u            /* no nearer in this long, and further than MPG_STUCK: teleport */
 #define MPG_STUCK 150.0f
 #define MPG_CLOSE_STILL 60.0f         /* the player stands: nearer than this, the character stays where it is */
@@ -157,6 +162,13 @@ typedef struct {
     MpVec last_here;
     float last_facing, drift, turned;
     int have_last;
+    /* the last teleport, to tell whether the game undid it (#199) */
+    uint32_t tp_at;     /* 0: nothing to check */
+    MpVec tp_from, tp_to;
+    int tp_undone;      /* teleports in a row that the game undid */
+    uint32_t tp_next;   /* no teleport before this time */
+    uint32_t remade_at;
+    int remakes;
 } MpRemote;
 
 typedef struct {
@@ -399,6 +411,11 @@ static void mpg_new_level(void)
         mpg.remote[i].id = -1;
         mpg.remote[i].model_made = 0;
         mpg.remote[i].retry = 0;
+        mpg.remote[i].tp_at = 0;
+        mpg.remote[i].tp_undone = 0;
+        mpg.remote[i].tp_next = 0;
+        mpg.remote[i].remade_at = 0;
+        mpg.remote[i].remakes = 0;
     }
     mpg.level_since = 0;
     mpg.level_count++;
@@ -607,9 +624,17 @@ static void mpg_spawn(int slot, MpVec at, uint32_t now)
     }
     mpg.ops.activate(r->id);
     c = mpg_find(r->id);
+    r->tp_at = 0;
     if (c && mpg.ops.rd32(c + MPG_CHAR_MOVER)) {
+        MpVec from;
+        int have_from = mpg_position(c, &from);
         mpg_point(at);
         mpg.ops.teleport(mpg.ops.rd32(c + MPG_CHAR_MOVER), mpg.ops.point);
+        if (have_from && mpg_distance(from, at) > MPG_FAR / 2) {   /* checked as any other teleport */
+            r->tp_at = now ? now : 1;
+            r->tp_from = from;
+            r->tp_to = at;
+        }
     }
     r->ordered = at;
     r->last_order = 0;
@@ -671,6 +696,34 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
         r->last_facing = isfinite(facing) ? facing : 0.0f;
         r->have_last = 1;
     }
+    /* A teleport the game undid: the character is back where it was before it, far from where it was put. After the
+     * stairs under 01 House's hatch fall, the game puts the character back upstairs every time (#199), so instead of a
+     * teleport ten times a second the character is made again where its player is, a few times at most. */
+    if (r->tp_at && now - r->tp_at >= MPG_HOLD_MS) {
+        int undone = mpg_distance(here, r->tp_to) > MPG_FAR / 2 && mpg_distance(here, r->tp_from) < MPG_UNDONE_NEAR;
+        r->tp_at = 0;
+        if (undone) {
+            r->tp_undone++;
+            r->tp_next = now + MPG_RETRY_TELEPORT_MS;
+            if (r->tp_undone <= 3 || r->tp_undone % 10 == 0)
+                mpg_say("player %d: the game put the character back at %.0f %.0f %.0f after a teleport to %.0f %.0f %.0f "
+                        "(%d in a row)", slot, here.x, here.y, here.z, r->tp_to.x, r->tp_to.y, r->tp_to.z, r->tp_undone);
+            if (r->tp_undone >= 2 && r->remakes < MPG_REMAKES &&
+                (!r->remade_at || now - r->remade_at >= MPG_REMAKE_MS)) {
+                mpg_say("player %d: making the character again where that player is", slot);
+                r->remakes++;
+                r->remade_at = now;
+                r->tp_undone = 0;
+                mpg.ops.deactivate(r->id);
+                r->id = -1;
+                r->retry = now;
+                return;
+            }
+        } else if (r->tp_undone) {
+            mpg_say("player %d: the teleport held this time", slot);
+            r->tp_undone = 0;
+        }
+    }
     if (now - r->last_order < MPG_ORDER_MS || !mpg_placed(target))
         return;
     away = mpg_distance(here, target);
@@ -681,8 +734,13 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
         r->still_at = now;
     }
     if (away > MPG_FAR || fabsf(here.z - target.z) > MPG_FLOOR || now - r->still_at > MPG_STUCK_MS) {
+        if (r->tp_at || (int32_t)(now - r->tp_next) < 0)
+            return;   /* the last teleport isn't checked yet, or the game undid it a moment ago */
         mpg_point(target);
         mpg.ops.teleport(mover, mpg.ops.point);
+        r->tp_at = now ? now : 1;
+        r->tp_from = here;
+        r->tp_to = target;
         r->still = target;
         r->still_at = now;
         r->walking = 0;
