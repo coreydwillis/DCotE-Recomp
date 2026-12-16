@@ -29,7 +29,7 @@ jobs:
       - name: Tools
         run: |
           brew install --quiet ninja sdl3 spirv-cross
-          curl -fsSL -o "$RUNNER_TEMP/slang.tar.gz" "https://github.com/shader-slang/slang/releases/download/v$SLANG_VERSION/slang-$SLANG_VERSION-macos-aarch64.tar.gz"
+          curl -fsSL --retry 4 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/slang.tar.gz" "https://github.com/shader-slang/slang/releases/download/v$SLANG_VERSION/slang-$SLANG_VERSION-macos-aarch64.tar.gz"
           echo "$SLANG_SHA256  $RUNNER_TEMP/slang.tar.gz" | shasum -a 256 -c
           mkdir "$RUNNER_TEMP/slang"
           tar -xf "$RUNNER_TEMP/slang.tar.gz" -C "$RUNNER_TEMP/slang"
@@ -39,7 +39,7 @@ jobs:
       # clang and lld of Alyx-ML's release: the same LLVM $LLVM_VERSION, built with the same llvm.mk. Compiling them takes over an hour
       - name: The compiler
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/release.zip" "https://github.com/Alyx-ML/Call-of-Cthulhu-Dark-Corners-of-the-Earth-MacOS-Metal/releases/download/v1.6.0/Call.of.Cthulhu.DCoTE.zip"
+          curl -fsSL --retry 4 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/release.zip" "https://github.com/Alyx-ML/Call-of-Cthulhu-Dark-Corners-of-the-Earth-MacOS-Metal/releases/download/v1.6.0/Call.of.Cthulhu.DCoTE.zip"
           echo "f3bf3dd48b078539b97acaf002b51b223801eae704f8f35c65082b2360129a38  $RUNNER_TEMP/release.zip" | shasum -a 256 -c
           ditto -x -k "$RUNNER_TEMP/release.zip" "$RUNNER_TEMP/release"
           app=$(find "$RUNNER_TEMP/release" -name "*.app" -maxdepth 2 | head -1)
@@ -54,7 +54,7 @@ jobs:
       - name: Other sources
         run: |
           cd Recomp-Framework/third_party
-          curl -fsSL -o capstone.tar.gz https://github.com/capstone-engine/capstone/archive/refs/tags/5.0.7.tar.gz
+          curl -fsSL --retry 4 --retry-all-errors --retry-delay 5 -o capstone.tar.gz https://github.com/capstone-engine/capstone/archive/refs/tags/5.0.7.tar.gz
           echo "$CAPSTONE_SHA256  capstone.tar.gz" | shasum -a 256 -c
           tar -xf capstone.tar.gz && rm capstone.tar.gz
           get() {   # <folder> <repository> <commit>
