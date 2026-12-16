@@ -73,6 +73,10 @@
 
 #define MPG_LEVEL 48                  /* the longest level name, with its end: MISC03_ASYLUM_CUTSCENE_FEDS is 27 */
 #define MPG_SPAWN_MS 1500u            /* in the level this long before the others appear */
+#define MPG_SETTLE_MS 1500u           /* after a level went away: the player in the next one this long before it counts */
+#define MPG_UNLOAD_MS 20000u          /* after a level went away: at most this long before the next one counts anyway */
+#define MPG_FILE_GRACE_MS 3000u       /* a level file opened this soon after the player appeared is that level's own */
+#define MPG_MASS_CHANGES 4            /* doors and pickups changed at once, not by the world: the level is being freed */
 #define MPG_ORDER_MS 100u             /* a new walking order at most this often */
 #define MPG_CLOSE 30.0f               /* nearer than this: no new order */
 #define MPG_FAR 600.0f                /* further than this: teleport */
@@ -171,6 +175,14 @@ typedef struct {
                                    a name too long */
     volatile int level_files;   /* level files opened in this session, perhaps on another thread */
     int level_files_seen;       /* level_files when the level was last taken from level_next */
+    int objects_seen;           /* this level's named objects have been seen (MPG_DOBS), in objects_map and its head */
+    uint32_t objects_map, objects_head;
+    uint32_t unloading;         /* when the level began to go away with the player still in it (mpg_level_gone); 0 not */
+    uint32_t unload_here;       /* while unloading: since when the player has been in a level, 0 while not */
+    int unload_had_objects;     /* while unloading: the level that went away had named objects */
+    int unload_changed;         /* while unloading: its named objects have been removed or changed since */
+    uint32_t unload_root;       /* the name map's root when it began to go away */
+    int32_t unload_ids[MP_MAX_PLAYERS];   /* the other players' characters when it began to go away */
     MpRemote remote[MP_MAX_PLAYERS];
     MpVec last_pos;
     uint32_t last_pos_time;
@@ -399,6 +411,7 @@ static void mpg_new_level(void)
     memset(mpg.gate_script_started, 0, sizeof mpg.gate_script_started);
     memset(mpg.item_held, 0, sizeof mpg.item_held);
     memset(mpg.pickup_hidden, 0, sizeof mpg.pickup_hidden);
+    mpg.objects_seen = 0;
 }
 
 static int mpg_lower(int c) { return c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c; }
@@ -955,15 +968,130 @@ static void mpg_world_doors(uint32_t now)
     }
 }
 
+/* ---- a level that goes away with the player still in it (#201) --------------------------------- */
+
+/* The root of the level's name map (MPG_DOBS), 0 while it is empty or not there; with the map and its head. */
+static uint32_t mpg_objects_root(uint32_t *map_out, uint32_t *head_out)
+{
+    uint32_t map = mpg.ops.rd32(MPG_DOBS + 0xC), head = map ? mpg.ops.rd32(map + 4) : 0,
+             root = head ? mpg.ops.rd32(head + 4) : 0;
+    if (map_out)
+        *map_out = map;
+    if (head_out)
+        *head_out = head;
+    return root && root != head ? root : 0;
+}
+
+/* The level goes away while the game still has the player in it: at the end of 01 House, the player's character
+ * stays while the game opens the next level's file and frees this level. Its doors then read closed and its pickups
+ * taken, and the other players' characters are gone. None of that may be shared, and those characters may not be
+ * made again with this level's script, which crashes the next level. So this is a new level now (mpg_new_level), and
+ * the player isn't in one until the next level is there (mpg_unloaded). */
+static void mpg_level_gone(uint32_t now, const char *why)
+{
+    uint32_t root = mpg_objects_root(NULL, NULL);
+    int i;
+    mpg_say("the level is going away (%s): none of it is shared, and the other players appear again in the next level",
+            why);
+    mpg.unload_had_objects = mpg.objects_seen;
+    for (i = 0; i < MP_MAX_PLAYERS; i++)
+        mpg.unload_ids[i] = mpg.remote[i].id;
+    mpg_new_level();
+    mpg.unloading = now ? now : 1;
+    mpg.unload_here = 0;
+    mpg.unload_changed = 0;
+    mpg.unload_root = root;
+}
+
+/* While a level goes away: is the next one there? The player has been in a level for MPG_SETTLE_MS and, when the old
+ * level had named objects, they were removed or changed and the next level has its own. Or MPG_UNLOAD_MS passed. */
+static int mpg_unloaded(uint32_t now)
+{
+    uint32_t root = mpg_objects_root(NULL, NULL);
+    if (root != mpg.unload_root)
+        mpg.unload_changed = 1;
+    if (!mpg.unload_here)
+        mpg.unload_here = now ? now : 1;
+    if (now - mpg.unloading >= MPG_UNLOAD_MS) {
+        int i;
+        if (mpg.unload_changed) {
+            mpg_say("no sign of the next level's objects in %u seconds: going on", MPG_UNLOAD_MS / 1000u);
+            return 1;
+        }
+        /* nothing of the level changed in all that time: it didn't go away, and its characters are still there */
+        mpg_say("the level didn't go away after all: going on in it");
+        for (i = 0; i < MP_MAX_PLAYERS; i++)
+            if (mpg.unload_ids[i] >= 0 && mpg_find(mpg.unload_ids[i])) {
+                mpg.remote[i].id = mpg.unload_ids[i];
+                mpg.remote[i].model_made = 1;
+            }
+        return 1;
+    }
+    return now - mpg.unload_here >= MPG_SETTLE_MS && (!mpg.unload_had_objects || (mpg.unload_changed && root));
+}
+
+/* Each frame the player is in a level: is the level still there? A level file the game opens is the next level's,
+ * unless nothing of this level was seen yet, or the player appeared only just now: then it is this level's own. And
+ * this level's named objects going away is this level going away. */
+static void mpg_check_level(uint32_t now)
+{
+    uint32_t map, head, root = mpg_objects_root(&map, &head);
+    if (mpg.level_files != mpg.level_files_seen) {
+        if (mpg.objects_seen && now - mpg.level_since >= MPG_FILE_GRACE_MS) {
+            mpg_level_gone(now, "the game opened the next level's file");
+            return;
+        }
+        mpg_level_begins();
+    }
+    if (root && !mpg.objects_seen) {
+        mpg.objects_seen = 1;
+        mpg.objects_map = map;
+        mpg.objects_head = head;
+    } else if (mpg.objects_seen && (!root || map != mpg.objects_map || head != mpg.objects_head)) {
+        mpg_level_gone(now, "its objects were removed");
+    }
+}
+
+/* The level's doors and pickups as they read now, before any of it is shared: a door that isn't a door any more, or
+ * MPG_MASS_CHANGES of them changed at once, and not to what the shared world has, is the level being freed. Players
+ * open a door or take a pickup at a time; in #201 every door read closed and every pickup taken at once. */
+static const char *mpg_objects_changed(uint32_t now)
+{
+    int i, changes = 0;
+    int32_t want;
+    for (i = 0; i < mpg.door_count; i++) {
+        struct MpDoor *d = &mpg.doors[i];
+        uint32_t state;
+        if (mpg.ops.rd32(d->at) != MPG_DOOR_VTABLE)
+            return "a door of it is gone";
+        state = mpg.ops.rd32(d->at + MPG_DOOR_STATE);
+        if (state <= 1 && d->last >= 0 && (int32_t)state != d->last && !(d->moved && now - d->moved < 1000) &&
+            !(mp_world_value(&mpg.net, MP_W_DOOR, d->name, &want) && want == (int32_t)state))
+            changes++;
+    }
+    for (i = 0; i < mpg.pickup_count; i++) {
+        struct MpPickup *p = &mpg.pickups[i];
+        if (p->last == 1 && !mpg.ops.rd32(p->at + MPG_PICKUP_SHOWN) &&
+            !(mp_world_value(&mpg.net, MP_W_TAKEN, p->key, &want) && want == 1))
+            changes++;
+    }
+    return changes >= MPG_MASS_CHANGES ? "many of its doors and pickups changed at once" : NULL;
+}
+
 /* Compares the game with the shared world: what happened here goes to the others, and what happened there is made to
  * happen here. Deaths so far: a character that died here is dead in the world, and one the world says is dead is
  * killed here (a death can't be undone, so the world's "alive" is never made true here). */
 static void mpg_world(uint32_t now)
 {
     int i;
+    const char *gone;
     if (now - mpg.last_world < MPG_WORLD_MS || !mpg.level_now[0])   /* a level not known: its names could be another's */
         return;
     mpg.last_world = now;
+    if ((gone = mpg_objects_changed(now)) != NULL) {
+        mpg_level_gone(now, gone);
+        return;
+    }
     mpg_world_doors(now);
     mpg_world_pickups();
     mpg_world_items();
@@ -1252,7 +1380,7 @@ static void mpg_frame(uint32_t now)
 {
     MpState mine, *state = NULL;
     uint32_t player;
-    int i, slot;
+    int i, slot, here = 0;
     if (!mpg.on)
         return;
     /* the game only runs with the focus (a game started behind another window never had it); in a session it runs anyway */
@@ -1334,6 +1462,22 @@ static void mpg_frame(uint32_t now)
         }
         if (sqrtf(mine.vel.x * mine.vel.x + mine.vel.y * mine.vel.y) > MPG_RUN)
             mine.flags |= MP_RUNNING;
+        here = 1;
+    }
+    /* a level that went away with the player in it: the player is in a level again once the next one is there */
+    if (mpg.unloading) {
+        if (!here)
+            mpg.unload_here = 0;
+        else if (mpg_unloaded(now))
+            mpg.unloading = 0;
+        else
+            here = 0;
+    }
+    if (here && mpg.level_since) {
+        mpg_check_level(now);
+        here = !mpg.unloading;
+    }
+    if (here) {
         state = &mine;
         if (!mpg.level_since) {
             mpg.level_since = now ? now : 1;
@@ -1350,6 +1494,8 @@ static void mpg_frame(uint32_t now)
         mpg_show(now);
     if (state)
         mpg_world(now);
+    if (mpg.unloading)
+        state = NULL;   /* the world found the level going away: nobody is made again in it */
     mpg_progress(state ? player : 0, mine.pos, now);
     mpg_write_status(now, state != NULL);
     if (state && now - mpg.last_log >= 5000) {
