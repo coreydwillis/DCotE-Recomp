@@ -45,6 +45,9 @@
 #define MPG_SCENE_STATIC 0x0C
 #define MPG_SCENE_PLANAR 0x25
 #define MPG_DOOR_MAX 64
+#define MPG_PICKUP 0x12               /* the type of a pickup among the level's objects */
+#define MPG_PICKUP_SHOWN 0x5Cu        /* a pickup's +0x5C: not 0 while it can be picked up (0x51A890 with 0 clears it) */
+#define MPG_PICKUP_MAX 192
 #define MPG_DOOR_SCAN_MS 10000u       /* how often the level's doors are listed again */
 #define MPG_CHAR_ID 0x48u
 #define MPG_CHAR_BODY 0x16Cu          /* its position is at +0xC (GetPositionOfCharacter) */
@@ -78,6 +81,7 @@
 #define MPG_STUCK_MS 3000u            /* no nearer in this long, and further than MPG_STUCK: teleport */
 #define MPG_STUCK 150.0f
 #define MPG_CLOSE_STILL 60.0f         /* the player stands: nearer than this, the character stays where it is */
+#define MPG_STOP_MS 300u              /* the player has stood this long near its character: the last walk is ended */
 #define MPG_STILL_MOVE 2.0f           /* this player moved less than this ... */
 #define MPG_STILL_MS 150u             /* ... in this long: standing, and its speed is sent as 0 */
 #define MPG_POOL_SPARE 16u            /* a level's animation pools get this many more places in a session ... */
@@ -111,6 +115,8 @@ typedef struct {
     int (*catchup_pressed)(void);
     void (*scene_object)(int type, const char *name);
     int (*teleport_player)(uint32_t point); /* player/camera movement, separate from the AI mover */
+    uint32_t (*find_object)(int type, const char *name);   /* the level's object of this type and name (0x4FA810 on
+                                                              0x4FD170), or 0 */
 } MpGameOps;
 
 static const struct { const char *key, *script; } mpg_gates[] = {
@@ -135,6 +141,8 @@ typedef struct {
     uint32_t last_order;
     MpVec ordered;
     int ordered_run;
+    int walking;        /* its last order was a walk that may still be going: stopped once its player stands near it */
+    int stops;          /* for the log: stop orders since the last report */
     /* for the log: how much the character moved and turned while its player stood, since the last report */
     MpVec last_here;
     float last_facing, drift, turned;
@@ -170,6 +178,8 @@ typedef struct {
     uint32_t last_catchup_poll;
     int door_count;
     uint32_t door_scan;
+    struct MpPickup { uint32_t at; char key[MP_KEY], name[MP_KEY]; int32_t last; } pickups[MPG_PICKUP_MAX];
+    int pickup_count;
     uint32_t last_seen;         /* when the player was last in a level */
     char status_path[512];      /* where the launcher reads how the session is going */
     uint32_t last_status;
@@ -347,6 +357,7 @@ static void mpg_new_level(void)
     memset(mpg.kill_tried, 0, sizeof mpg.kill_tried);
     mpg.door_count = 0;
     mpg.door_scan = 0;
+    mpg.pickup_count = 0;
     memset(mpg.gate_done, 0, sizeof mpg.gate_done);
     memset(mpg.gate_script_started, 0, sizeof mpg.gate_script_started);
     memset(mpg.item_held, 0, sizeof mpg.item_held);
@@ -473,6 +484,7 @@ static void mpg_spawn(int slot, MpVec at, uint32_t now)
     }
     r->ordered = at;
     r->last_order = 0;
+    r->walking = 0;
     r->still = at;
     r->still_at = now;
     mpg_say("player %d (%s) appears as %s at %.0f %.0f %.0f", slot, mpg.net.peers[slot].name, name, at.x, at.y, at.z);
@@ -544,6 +556,16 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
         mpg.ops.teleport(mover, mpg.ops.point);
         r->still = target;
         r->still_at = now;
+        r->walking = 0;
+    } else if (r->walking && speed < MP_STILL_SPEED && away <= MPG_CLOSE_STILL && now - r->last_order >= MPG_STOP_MS) {
+        /* its player stands, and it is close enough: a walk still going would play in place against the exact point
+         * (#185), so it is told to walk to where it already is, which ends the walk and leaves it at rest */
+        mpg_point(here);
+        mpg.ops.move_to(mover, mpg.ops.point, 0);
+        r->walking = 0;
+        r->stops++;
+        r->last_order = now;
+        return;
     } else if (away > (speed < MP_STILL_SPEED ? MPG_CLOSE_STILL : MPG_CLOSE) &&
                (mpg_distance(target, r->ordered) > MPG_REORDER_DIST || run != r->ordered_run ||
                 now - r->last_order >= MPG_REORDER_MS)) {
@@ -554,6 +576,7 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
         }
         mpg_point(target);
         mpg.ops.move_to(mover, mpg.ops.point, run);
+        r->walking = 1;
     } else {
         return;
     }
@@ -626,10 +649,13 @@ static uint32_t mpg_dob(uint32_t number)
 static void mpg_scan_doors(void)
 {
     uint32_t map = mpg.ops.rd32(MPG_DOBS + 0xC), head = map ? mpg.ops.rd32(map + 4) : 0, stack[96];
-    int top = 0, visited = 0, before = mpg.door_count;
+    int top = 0, visited = 0, before = mpg.door_count, pickups_before = mpg.pickup_count;
     static struct MpDoor old[MPG_DOOR_MAX];
+    static struct MpPickup old_pickups[MPG_PICKUP_MAX];
     memcpy(old, mpg.doors, (size_t)before * sizeof *old);
+    memcpy(old_pickups, mpg.pickups, (size_t)pickups_before * sizeof *old_pickups);
     mpg.door_count = 0;
+    mpg.pickup_count = 0;
     if (!head)
         return;
     stack[top++] = mpg.ops.rd32(head + 4);
@@ -662,7 +688,49 @@ static void mpg_scan_doors(void)
                     }
                 mpg.door_count++;
             }
+        } else if (dob && mpg.ops.find_object && mpg.pickup_count < MPG_PICKUP_MAX) {
+            /* a pickup: the game finds it by its name as one */
+            struct MpPickup *p = &mpg.pickups[mpg.pickup_count];
+            char name[MP_KEY];
+            uint32_t at;
+            mpg_string(node + 0xC, name, sizeof name);
+            if (name[0] && (at = mpg.ops.find_object(MPG_PICKUP, name)) != 0 &&
+                snprintf(p->key, MP_KEY, "%s/%s", mpg.net.cfg.level, name) < MP_KEY) {
+                int k;
+                memcpy(p->name, name, sizeof name);
+                p->at = at;
+                p->last = -1;
+                for (k = 0; k < pickups_before; k++)   /* a pickup listed before keeps what was seen of it */
+                    if (old_pickups[k].at == at)
+                        p->last = old_pickups[k].last;
+                mpg.pickup_count++;
+            }
         }
+    }
+}
+
+/* Pickups: one that is taken here (it could be picked up and can't any more) is taken in the world, and one the world
+ * says was taken is taken away here, so it is gone in every game. Whoever picked it up has it: ammunition, healing and
+ * other supplies aren't copied (the story items in mpg_story_items are given to everyone). A pickup that a script shows
+ * later, or that was never there, is left as it is. */
+static void mpg_world_pickups(void)
+{
+    int i;
+    for (i = 0; i < mpg.pickup_count; i++) {
+        struct MpPickup *p = &mpg.pickups[i];
+        int32_t taken;
+        int32_t shown = mpg.ops.rd32(p->at + MPG_PICKUP_SHOWN) != 0;
+        if (mp_world_value(&mpg.net, MP_W_TAKEN, p->key, &taken) && taken == 1) {
+            if (shown && mpg.ops.hide_pickup) {
+                mpg_say("%s was taken in another player's game: gone here", p->key);
+                mpg.ops.hide_pickup(p->name);
+                shown = mpg.ops.rd32(p->at + MPG_PICKUP_SHOWN) != 0;
+            }
+        } else if (p->last == 1 && !shown) {
+            mpg_say("%s taken here: shared", p->key);
+            mp_world_set(&mpg.net, MP_W_TAKEN, p->key, 1);
+        }
+        p->last = shown;
     }
 }
 
@@ -736,11 +804,13 @@ static void mpg_world_doors(uint32_t now)
 {
     int i;
     if (!mpg.door_scan || now - mpg.door_scan >= MPG_DOOR_SCAN_MS) {
-        int before = mpg.door_count;
+        int before = mpg.door_count, pickups_before = mpg.pickup_count;
         mpg.door_scan = now ? now : 1;
         mpg_scan_doors();
         if (mpg.door_count != before)
             mpg_say("%d doors in the shared world", mpg.door_count);
+        if (mpg.pickup_count && mpg.pickup_count != pickups_before)
+            mpg_say("%d pickups in the shared world", mpg.pickup_count);
     }
     for (i = 0; i < mpg.door_count; i++) {
         uint32_t state = mpg.ops.rd32(mpg.doors[i].at + MPG_DOOR_STATE);
@@ -779,6 +849,7 @@ static void mpg_world(uint32_t now)
         return;
     mpg.last_world = now;
     mpg_world_doors(now);
+    mpg_world_pickups();
     mpg_world_items();
     for (i = 0; i < MPG_CHAR_COUNT; i++) {
         char key[MP_KEY];
@@ -1099,10 +1170,11 @@ static void mpg_frame(uint32_t now)
                 MpRemote *r = &mpg.remote[i];
                 mpg_say("  player %d's character at %.0f %.0f %.0f, %.0f from where that player is; faces %.0f degrees, "
                         "that player looks at %.0f. While that player stood it moved %.0f and turned %.0f degrees. "
-                        "Longest wait for a state %u ms, %u times past the newest", i, at.x, at.y, at.z,
+                        "Longest wait for a state %u ms, %u times past the newest. %d stop orders", i, at.x, at.y, at.z,
                         mpg_distance(at, s.pos), mp_turn(0.0f, facing, 1.0f) * 57.2958f, s.yaw * 57.2958f, r->drift,
-                        r->turned * 57.2958f, p->gap_max, p->ahead_count);
+                        r->turned * 57.2958f, p->gap_max, p->ahead_count, r->stops);
                 r->drift = r->turned = 0.0f;
+                r->stops = 0;
                 p->gap_max = 0;
                 p->ahead_count = 0;
             }

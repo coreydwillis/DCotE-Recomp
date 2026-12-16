@@ -180,6 +180,17 @@ static void m_scene_object(int type, const char *name)
     }
 }
 
+/* the level's object of this type and name: 0x4FA810 on the level's objects (0x4FD170), as m_hide_pickup finds one */
+static uint32_t m_find_object(int type, const char *name)
+{
+    uint32_t objects = call_this(0x004FD170u, 0, 0, NULL), args[] = { gstrdup(name), (uint32_t)type };
+    if (!objects || !args[0])
+        return 0;
+    uint32_t object = call_this(0x004FA810u, objects, 2, args);
+    gfree(args[0]);
+    return object;
+}
+
 static void m_wake(void)
 {
     CPU *c = rt_cpu();
@@ -195,7 +206,8 @@ int coc_mp_configure(void)
     MpConfig cfg;
     MpGameOps ops = { m_rd32, m_rdf, m_wrf, 0, m_create_model, m_add_character, m_activate, m_deactivate,
                       m_move_to, m_teleport, m_start_level, m_log, m_wake, m_fail, m_view, m_kill, m_door,
-                      m_lock, m_inventory, m_hide_pickup, m_run_script, m_catchup_pressed, m_scene_object, m_teleport_player };
+                      m_lock, m_inventory, m_hide_pickup, m_run_script, m_catchup_pressed, m_scene_object, m_teleport_player,
+                      m_find_object };
     snprintf(path, sizeof path, "%s/multiplayer-session.txt", rt_game_dir);
     int found = mpg_read_session(path, &cfg, why, sizeof why);
     if (!found) return 0;
