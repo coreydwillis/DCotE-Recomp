@@ -144,6 +144,8 @@ typedef struct {
     int (*global_int)(const char *name, int32_t *value);   /* a script global (D_GetGlobalInt, on the scripts
                                                               0x78CF00 by 0x488F00): 1 and its value when the level's
                                                               scripts have set it, else 0. NULL op: no shared events */
+    void (*set_difficulty)(int level);   /* 1 easy to 4 mythos, as the main menu's difficulty screen sets it
+                                            (0x4B1B80's +0x668), before a level starts. NULL op: as the game has it */
 } MpGameOps;
 
 static const struct { const char *key, *script; } mpg_gates[] = {
@@ -354,6 +356,8 @@ static int mpg_read_session(const char *path, MpConfig *cfg, char *why, size_t w
             snprintf(cfg->level, sizeof cfg->level, "%s", v);
         else if (!strcmp(line, "created"))
             created = atoll(v);
+        else if (!strcmp(line, "difficulty"))
+            cfg->difficulty = atoi(v) >= 1 && atoi(v) <= 4 ? atoi(v) : 0;
     }
     fclose(f);
     remove(path);
@@ -443,6 +447,15 @@ static void mpg_menu_ready(void)
         return;
     mpg.started = 1;
     mpg_notice(NULL);
+    {
+        /* the host's difficulty, for everyone: GeneralPreLevelSetup and AISetup read it as each level starts */
+        static const char *names[] = { "", "easy", "normal", "hard", "mythos" };
+        int d = mpg.net.cfg.role == MP_HOST ? mpg.net.cfg.difficulty : mpg.net.host_difficulty;
+        if (d >= 1 && d <= 4 && mpg.ops.set_difficulty) {
+            mpg.ops.set_difficulty(d);
+            mpg_say("difficulty %s, as the host chose", names[d]);
+        }
+    }
     mpg_say("starting %s", mpg.net.cfg.level);
     mpg.ops.start_level(mpg.net.cfg.level);
 }
