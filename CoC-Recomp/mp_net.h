@@ -131,6 +131,7 @@ typedef struct {
     char level[MP_LEVEL];
     uint32_t session;         /* 0 for none */
     uint32_t build;           /* of the game's exe: players must have the same */
+    int difficulty;           /* the host's: 1 easy, 2 normal, 3 hard, 4 mythos; 0 as each game has it */
 } MpConfig;
 
 typedef struct {
@@ -139,6 +140,7 @@ typedef struct {
     struct sockaddr_in host;  /* MP_JOIN: where the host is */
     int slot;                 /* this player's, or -1 until the host answers */
     int refused;              /* a REFUSE_ reason */
+    int host_difficulty;      /* MP_JOIN: the difficulty the host's welcome gave, 0 for none */
     uint32_t seq, last_state, last_roster, last_join, heard_host;
     MpPeer peers[MP_MAX_PLAYERS];
     void (*log)(const char *text);
@@ -264,7 +266,7 @@ static size_t mp_body(int kind)
 {
     switch (kind) {
     case MSG_JOIN: return MP_NAME + 4 + MP_LEVEL;
-    case MSG_WELCOME: return 2 + MP_LEVEL;
+    case MSG_WELCOME: return 2 + MP_LEVEL + 1;
     case MSG_REFUSE: return 1;
     case MSG_STATE: return 4 + 24 + 1 + 8;
     case MSG_ROSTER: return 1 + MP_MAX_PLAYERS * (1 + MP_NAME);
@@ -759,6 +761,7 @@ static void mp_host_read(MpNet *n, MpBuf *b, int kind, uint32_t seq, const struc
         mp_put8(&w, (uint8_t)slot);
         mp_put8(&w, MP_MAX_PLAYERS);
         mp_putname(&w, n->cfg.level, MP_LEVEL);
+        mp_put8(&w, (uint8_t)(n->cfg.difficulty >= 1 && n->cfg.difficulty <= 4 ? n->cfg.difficulty : 0));
         mp_send(n, d, w.at, from);
         (void)level;
         return;
@@ -809,12 +812,14 @@ static void mp_join_read(MpNet *n, MpBuf *b, int kind, int sender, uint32_t seq,
         return;
     n->heard_host = now;
     if (kind == MSG_WELCOME) {
-        int slot = mp_get8(b);
+        int slot = mp_get8(b), difficulty;
         char level[MP_LEVEL];
         mp_get8(b);
         mp_getname(b, level, sizeof level);
+        difficulty = mp_get8(b);
         if (b->bad || slot < 1 || slot >= MP_MAX_PLAYERS)
             return;
+        n->host_difficulty = difficulty <= 4 ? difficulty : 0;
         if (n->slot != slot) {
             mp_say(n, "the host answered after %u join requests: this is player %d, in %s", n->joins_sent, slot, level);
             n->joins_sent = n->join_since = 0;

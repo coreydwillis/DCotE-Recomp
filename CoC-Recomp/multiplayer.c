@@ -175,6 +175,14 @@ static int m_global_int(const char *name, int32_t *value)
     return found;
 }
 
+/* The difficulty (1 easy to 4 mythos) where the main menu's difficulty screen puts it: +0x668 of 0x4B1B80's object */
+static void m_set_difficulty(int level)
+{
+    uint32_t settings = call_this(0x004B1B80u, 0, 0, NULL);
+    if (settings)
+        wr32(settings + 0x668u, (uint32_t)level);
+}
+
 static int m_catchup_pressed(void)
 {
     extern uint8_t rt_keys[256];
@@ -232,7 +240,7 @@ int coc_mp_configure(void)
     MpGameOps ops = { m_rd32, m_rdf, m_wrf, 0, m_create_model, m_add_character, m_activate, m_deactivate,
                       m_move_to, m_teleport, m_start_level, m_log, m_wake, m_fail, m_view, m_kill, m_door,
                       m_lock, m_inventory, m_hide_pickup, m_run_script, m_catchup_pressed, m_scene_object, m_teleport_player,
-                      m_find_object, m_notice, m_global_int };
+                      m_find_object, m_notice, m_global_int, m_set_difficulty };
     snprintf(path, sizeof path, "%s/multiplayer-session.txt", rt_game_dir);
     int found = mpg_read_session(path, &cfg, why, sizeof why);
     if (!found) return 0;
