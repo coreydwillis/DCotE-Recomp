@@ -117,6 +117,8 @@ typedef struct {
     int (*teleport_player)(uint32_t point); /* player/camera movement, separate from the AI mover */
     uint32_t (*find_object)(int type, const char *name);   /* the level's object of this type and name (0x4FA810 on
                                                               0x4FD170), or 0 */
+    void (*notice)(const char *text);   /* a line shown on the screen every frame until the next call; NULL clears it.
+                                           Called only when the text changes. NULL op: nothing is shown */
 } MpGameOps;
 
 static const struct { const char *key, *script; } mpg_gates[] = {
@@ -166,6 +168,7 @@ typedef struct {
     uint32_t moved_at;
     float yaw, pitch;           /* where this player last looked */
     uint32_t waiting_said;      /* the host: when it last said it waits for another player */
+    char notice[200];           /* the text on the screen (ops.notice), "" for none */
     uint32_t last_log;
     uint32_t last_world;                     /* when the shared world was last compared with the game */
     uint32_t kill_tried[MPG_CHAR_COUNT];     /* when a character the world says is dead was last killed here */
@@ -306,8 +309,21 @@ static int mpg_begin(const MpGameOps *ops, const MpConfig *cfg)
     return 1;
 }
 
+/* The text on the screen, while the main menu waits (#190). Only a change goes to the game. */
+static void mpg_notice(const char *text)
+{
+    if (!text)
+        text = "";
+    if (!strcmp(mpg.notice, text))
+        return;
+    snprintf(mpg.notice, sizeof mpg.notice, "%s", text);
+    if (mpg.ops.notice)
+        mpg.ops.notice(mpg.notice[0] ? mpg.notice : NULL);
+}
+
 static void mpg_end(void)
 {
+    mpg_notice(NULL);
     if (mpg.on)
         mp_close(&mpg.net);
     mpg.on = 0;
@@ -319,6 +335,7 @@ static void mpg_give_up(const char *why)
     char text[512];
     FILE *f;
     mpg.started = 1;
+    mpg_notice(NULL);
     mpg_say("giving up: %s", why);
     if (mpg.status_path[0] && (f = fopen(mpg.status_path, "w")) != NULL) {
         fprintf(f, "state=failed\nrole=join\nreason=%s\n", why);
@@ -337,6 +354,7 @@ static void mpg_menu_ready(void)
     if (!mpg.on || mpg.started)
         return;
     mpg.started = 1;
+    mpg_notice(NULL);
     mpg_say("starting %s", mpg.net.cfg.level);
     mpg.ops.start_level(mpg.net.cfg.level);
 }
@@ -1086,6 +1104,8 @@ static void mpg_frame(uint32_t now)
                     mpg.waiting_said = now ? now : 1;
                     mpg_say("waiting at the main menu for another player to join");
                 }
+                mpg_notice("Waiting for another player to join. Don't choose anything in the menu: "
+                           "the game starts by itself.");
             } else if (mpg.net.cfg.role == MP_HOST || mpg.net.slot >= 0) {
                 mpg_menu_ready();
             } else if (mpg.net.refused) {
@@ -1095,7 +1115,11 @@ static void mpg_frame(uint32_t now)
                          "it plays another level");
                 mpg_give_up(why);
                 return;
-            } else if (now - mpg.menu_since >= MPG_GIVE_UP_MS) {
+            } else if (now - mpg.menu_since < MPG_GIVE_UP_MS) {
+                snprintf(why, sizeof why, "Joining the host at %s. Don't choose anything in the menu: the game starts "
+                         "by itself.", mpg.net.cfg.address);
+                mpg_notice(why);
+            } else {
                 snprintf(why, sizeof why, "no answer from the host at %s in %u seconds. Check that the host's game is "
                          "running, that the address is right, and that the host's firewall lets the game use UDP port %d",
                          mpg.net.cfg.address, MPG_GIVE_UP_MS / 1000u, mpg.net.cfg.port);
