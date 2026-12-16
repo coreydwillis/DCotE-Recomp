@@ -33,14 +33,14 @@ jobs:
         run: |
           printf 'Acquire::Retries "3";\nAcquire::http::Timeout "20";\nAcquire::https::Timeout "20";\n' | sudo tee /etc/apt/apt.conf.d/99timeout
           sudo rm -f /etc/apt/sources.list.d/microsoft*   # not needed here, and sometimes it refuses runners
-          timeout 120 sudo apt-get update -q || sudo apt-get update -q
+          timeout 120 sudo apt-get -o Acquire::Retries=5 update -q || sudo apt-get -o Acquire::Retries=5 update -q
           # the second part is for SDL 3: the window systems, sound systems and controllers that it finds at run time
-          sudo apt-get install -qy --no-install-recommends clang lld make cmake ninja-build nasm pkg-config xvfb weston zstd gcc-mingw-w64-i686 \
+          sudo apt-get -o Acquire::Retries=5 install -qy --no-install-recommends clang lld make cmake ninja-build nasm pkg-config xvfb weston zstd gcc-mingw-w64-i686 \
             libvulkan1 mesa-vulkan-drivers \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
             libwayland-dev wayland-protocols libdecor-0-dev libdrm-dev libgbm-dev libegl-dev libgl-dev libgles-dev \
             libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libusb-1.0-0-dev libfribidi-dev libthai-dev
-          curl -fsSL -o capstone.tar.gz https://github.com/capstone-engine/capstone/archive/refs/tags/5.0.7.tar.gz
+          curl -fsSL --retry 4 --retry-all-errors --retry-delay 5 -o capstone.tar.gz https://github.com/capstone-engine/capstone/archive/refs/tags/5.0.7.tar.gz
           echo "$CAPSTONE_SHA256  capstone.tar.gz" | sha256sum -c
           tar -xf capstone.tar.gz -C ../third_party
       - uses: actions/cache@v6
