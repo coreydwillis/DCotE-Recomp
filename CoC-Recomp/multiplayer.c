@@ -207,7 +207,7 @@ int coc_mp_configure(void)
     MpGameOps ops = { m_rd32, m_rdf, m_wrf, 0, m_create_model, m_add_character, m_activate, m_deactivate,
                       m_move_to, m_teleport, m_start_level, m_log, m_wake, m_fail, m_view, m_kill, m_door,
                       m_lock, m_inventory, m_hide_pickup, m_run_script, m_catchup_pressed, m_scene_object, m_teleport_player,
-                      m_find_object };
+                      m_find_object, NULL /* notice: not drawn here yet (#190) */ };
     snprintf(path, sizeof path, "%s/multiplayer-session.txt", rt_game_dir);
     int found = mpg_read_session(path, &cfg, why, sizeof why);
     if (!found) return 0;
