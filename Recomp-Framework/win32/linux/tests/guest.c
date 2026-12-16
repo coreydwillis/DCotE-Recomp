@@ -212,6 +212,15 @@ static int graphics_smooth(void) {
     }
     return between && pixel(150, 150) == 0x7F0000 && pixel(600, 450) == 0x00007F;
 }
+// the multiplayer line (run.c says "Test"): dark grey near the bottom in the middle, over the picture after the brightness
+static int graphics_notice(void) {
+    if (!device) return 0;
+    IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, 0xFFFFFFFF, 1.0f, 0);
+    if (FAILED(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL))) return 0;
+    // 640 by 480: the line is drawn at half size, 22 pixels high, 14 above the bottom; under the letters is the grey
+    DWORD box = pixel(320, 463), above = pixel(320, 300), grey = box & 255;
+    return above == 0x7F7F7F && box == grey * 0x010101u && grey > 0x20 && grey < 0x40;
+}
 // a full-screen game asks for 60 Hz: 60 pictures take about a second
 static int graphics_pace(void) {
     if (!device) return 0;
@@ -241,6 +250,7 @@ void start(void) {
     check("a pointer on a wide screen", graphics_pointer());
     check("brightness", graphics_brightness());
     check("anti-aliasing", graphics_smooth());
+    check("the multiplayer line", graphics_notice());
     say(failed ? "failed\r\n" : "passed\r\n");
     CloseHandle(out);
     ExitProcess((UINT)failed);

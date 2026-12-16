@@ -237,14 +237,7 @@ static void SDLCALL full_main(void *p) {
     if (w && !!(SDL_GetWindowFlags(w->win) & SDL_WINDOW_FULLSCREEN) != a->on) SDL_SetWindowFullscreen(w->win, a->on);
     free(a);
 }
-// The multiplayer line (rt_cocoa_notice): SDL draws no text, so for now it goes after the game's title. Main thread only
-static char notice_text[256];
-static void show_title(Window *w) {
-    char t[sizeof w->title + sizeof notice_text + 4];
-    if (notice_text[0]) snprintf(t, sizeof t, "%s | %s", w->title, notice_text);
-    else snprintf(t, sizeof t, "%s", w->title);
-    SDL_SetWindowTitle(w->win, t);
-}
+static void show_title(Window *w) { SDL_SetWindowTitle(w->win, w->title); }
 static void SDLCALL title_main(void *p) {
     Ask *a = p;
     Window *w = by_hwnd(a->hwnd);
@@ -252,13 +245,6 @@ static void SDLCALL title_main(void *p) {
         snprintf(w->title, sizeof w->title, "%s", a->title ? a->title : "");
         show_title(w);
     }
-    free((void *)a->title);
-    free(a);
-}
-static void SDLCALL notice_main(void *p) {
-    Ask *a = p;
-    snprintf(notice_text, sizeof notice_text, "%s", a->title ? a->title : "");
-    for (int i = 0; i < nwindows; i++) show_title(&windows[i]);
     free((void *)a->title);
     free(a);
 }
@@ -271,7 +257,23 @@ static void later(SDL_MainThreadCallback f, Ask a) {
 void rt_cocoa_set_size(uint32_t hwnd, int w, int h) { later(size_main, (Ask){.hwnd = hwnd, .w = w, .h = h}); }
 void rt_cocoa_full_screen(uint32_t hwnd, int on) { if (!rt_headless) later(full_main, (Ask){.hwnd = hwnd, .on = on != 0}); }
 void rt_cocoa_set_title(uint32_t hwnd, const char *title) { later(title_main, (Ask){.hwnd = hwnd, .title = strdup(title)}); }
-void rt_cocoa_notice(const char *text) { later(notice_main, (Ask){.title = text && text[0] ? strdup(text) : NULL}); }
+// The multiplayer line: d3d9_draw.h draws it over the picture (notice_apply). Any thread
+static pthread_mutex_t notice_mu = PTHREAD_MUTEX_INITIALIZER;
+static char notice_text[256];
+static unsigned notice_gen;
+void rt_cocoa_notice(const char *text) {
+    if (!text) text = "";
+    pthread_mutex_lock(&notice_mu);
+    if (strcmp(notice_text, text)) { snprintf(notice_text, sizeof notice_text, "%s", text); notice_gen++; }
+    pthread_mutex_unlock(&notice_mu);
+}
+unsigned rt_linux_notice(char *out, size_t n) {
+    pthread_mutex_lock(&notice_mu);
+    snprintf(out, n, "%s", notice_text);
+    unsigned gen = notice_gen;
+    pthread_mutex_unlock(&notice_mu);
+    return gen;
+}
 static void SDLCALL screen_main(void *p) {
     Ask *a = p;
     const SDL_DisplayMode *m = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
