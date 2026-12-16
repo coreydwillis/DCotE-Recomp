@@ -38,7 +38,7 @@ typedef int mp_socket;
 #define MP_NO_SOCKET (-1)
 #endif
 
-#define MP_VERSION 9
+#define MP_VERSION 10
 #define MP_PORT 39741
 #define MP_MAX_PLAYERS 4
 #define MP_NAME 24
@@ -135,6 +135,7 @@ typedef struct {
     uint32_t build;           /* of the game's exe: players must have the same */
     int difficulty;           /* the host's: 1 easy, 2 normal, 3 hard, 4 mythos; 0 as each game has it */
     int friendly_fire;        /* the host's: 1 when players' shots hurt each other */
+    int coop_enemies;         /* the host's: 1 for a second of each enemy (#203) */
 } MpConfig;
 
 typedef struct {
@@ -145,6 +146,7 @@ typedef struct {
     int refused;              /* a REFUSE_ reason */
     int host_difficulty;      /* MP_JOIN: the difficulty the host's welcome gave, 0 for none */
     int host_friendly_fire;   /* MP_JOIN: 1 when the host's welcome said players' shots hurt each other */
+    int host_coop_enemies;    /* MP_JOIN: 1 when the host's welcome said each enemy comes twice (#203) */
     uint32_t seq, last_state, last_roster, last_join, heard_host;
     MpPeer peers[MP_MAX_PLAYERS];
     void (*log)(const char *text);
@@ -270,7 +272,7 @@ static size_t mp_body(int kind)
 {
     switch (kind) {
     case MSG_JOIN: return MP_NAME + 4 + MP_LEVEL;
-    case MSG_WELCOME: return 2 + MP_LEVEL + 2;
+    case MSG_WELCOME: return 2 + MP_LEVEL + 3;
     case MSG_REFUSE: return 1;
     case MSG_STATE: return 4 + 24 + 1 + 8;
     case MSG_ROSTER: return 1 + MP_MAX_PLAYERS * (1 + MP_NAME);
@@ -768,6 +770,7 @@ static void mp_host_read(MpNet *n, MpBuf *b, int kind, uint32_t seq, const struc
         mp_putname(&w, n->cfg.level, MP_LEVEL);
         mp_put8(&w, (uint8_t)(n->cfg.difficulty >= 1 && n->cfg.difficulty <= 4 ? n->cfg.difficulty : 0));
         mp_put8(&w, (uint8_t)(n->cfg.friendly_fire ? 1 : 0));
+        mp_put8(&w, (uint8_t)(n->cfg.coop_enemies ? 1 : 0));
         mp_send(n, d, w.at, from);
         (void)level;
         return;
@@ -818,16 +821,18 @@ static void mp_join_read(MpNet *n, MpBuf *b, int kind, int sender, uint32_t seq,
         return;
     n->heard_host = now;
     if (kind == MSG_WELCOME) {
-        int slot = mp_get8(b), difficulty, friendly_fire;
+        int slot = mp_get8(b), difficulty, friendly_fire, coop_enemies;
         char level[MP_LEVEL];
         mp_get8(b);
         mp_getname(b, level, sizeof level);
         difficulty = mp_get8(b);
         friendly_fire = mp_get8(b);
+        coop_enemies = mp_get8(b);
         if (b->bad || slot < 1 || slot >= MP_MAX_PLAYERS)
             return;
         n->host_difficulty = difficulty <= 4 ? difficulty : 0;
         n->host_friendly_fire = friendly_fire == 1;
+        n->host_coop_enemies = coop_enemies == 1;
         if (n->slot != slot) {
             mp_say(n, "the host answered after %u join requests: this is player %d, in %s", n->joins_sent, slot, level);
             n->joins_sent = n->join_since = 0;
