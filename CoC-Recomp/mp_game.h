@@ -78,6 +78,17 @@
 #define MPG_APP_ACTIVE 0x006C8074u    /* the game's application (0x6C8040) +0x34: it has the focus; without, it doesn't run */
 #define MPG_MODEL_COUNT 0x008AAE08u   /* models made with CreateModel in this level, at most 50 */
 #define MPG_MODEL_MAX 50u
+#define MPG_MODELS 0x008B09D0u        /* the level's models (registry +0x5BC0): a name of 32 bytes, its type, its variant */
+#define MPG_MODEL_SIZE 40u
+#define MPG_MODEL_NAME 32u
+#define MPG_ACTIVE_LIST 0x008B0830u   /* the registry's +0x5A20: the places of its active characters ... */
+#define MPG_ACTIVE_COUNT 0x008B08F8u  /* ... and how many */
+#define MPG_CHAR_FRIENDLY 0x88u       /* Friendly (+0x38 of its CoCCharacterVariables) */
+#define MPG_ADDED_MAX 64              /* characters a level adds that co-op enemies can make a second of (#203) */
+#define MPG_ADDED_NAME 64
+#define MPG_TWIN_WAIT_MS 1500u        /* a character's startup script has set whether it is an enemy by then */
+#define MPG_TWIN_GIVE_UP_MS 30000u
+#define MPG_TWIN_APART 60.0f          /* a second enemy is put this far from the first */
 
 #define MPG_LEVEL 48                  /* the longest level name, with its end: MISC03_ASYLUM_CUTSCENE_FEDS is 27 */
 #define MPG_SPAWN_MS 1500u            /* in the level this long before the others appear */
@@ -268,6 +279,10 @@ typedef struct {
     uint32_t last_log;
     uint32_t last_world;                     /* when the shared world was last compared with the game */
     uint32_t kill_tried[MPG_CHAR_COUNT];     /* when a character the world says is dead was last killed here */
+    struct MpAdded { char name[MPG_ADDED_NAME], script[260], model[MPG_MODEL_NAME]; uint32_t at, made; int32_t twin;
+                     uint8_t placed, skip; } added[MPG_ADDED_MAX];   /* characters the level added (#203) */
+    int added_count;
+    int adding;                 /* this code is adding a character: the game's AddCharacter isn't the level's */
     struct MpDoor { uint32_t at; char name[MP_KEY]; uint32_t moved; int32_t last, locked; int seen_open; } doors[MPG_DOOR_MAX];
     uint8_t gate_done[MPG_GATE_COUNT], gate_script_started[MPG_GATE_COUNT];
     uint8_t item_held[MPG_ITEM_COUNT], pickup_hidden[MPG_ITEM_COUNT];
@@ -374,6 +389,8 @@ static int mpg_read_session(const char *path, MpConfig *cfg, char *why, size_t w
             cfg->difficulty = atoi(v) >= 1 && atoi(v) <= 4 ? atoi(v) : 0;
         else if (!strcmp(line, "friendly_fire"))
             cfg->friendly_fire = atoi(v) == 1;
+        else if (!strcmp(line, "coop_enemies"))
+            cfg->coop_enemies = atoi(v) == 1;
     }
     fclose(f);
     remove(path);
@@ -411,6 +428,8 @@ static int mpg_begin(const MpGameOps *ops, const MpConfig *cfg)
             cfg->role == MP_HOST ? "hosting" : "joining", cfg->name, cfg->level);
     if (cfg->role == MP_HOST)
         mpg_say("friendly fire %s", cfg->friendly_fire ? "on: players' shots hurt each other" : "off");
+    if (cfg->role == MP_HOST)
+        mpg_say("co-op enemies %s", cfg->coop_enemies ? "on: each enemy comes twice" : "off");
     if (!mp_open(&mpg.net, cfg, mpg_log_line)) {
         mpg_say("multiplayer is off: %s", mpg.net.error);
         return 0;
@@ -475,6 +494,8 @@ static void mpg_menu_ready(void)
         }
         if (mpg.net.cfg.role != MP_HOST)
             mpg_say("friendly fire %s, as the host chose", mpg.net.host_friendly_fire ? "on" : "off");
+        if (mpg.net.cfg.role != MP_HOST)
+            mpg_say("co-op enemies %s, as the host chose", mpg.net.host_coop_enemies ? "on" : "off");
     }
     mpg_say("starting %s", mpg.net.cfg.level);
     mpg.ops.start_level(mpg.net.cfg.level);
@@ -499,6 +520,7 @@ static void mpg_new_level(void)
         mpg.remote[i].ff_id = -1;
     }
     mpg.hurt_ready = 0;
+    mpg.added_count = 0;
     mpg.level_since = 0;
     mpg.level_count++;
     mpg.level_changed = 1;
@@ -1548,6 +1570,168 @@ static void mpg_events_frame(uint32_t player, uint32_t now)
 /* Friendly fire (#204). Another player's character here is a stand-in: it keeps so much Health that no hit kills it,
  * and enemies leave it alone. With the host's friendly fire on, what this game's player takes off it is shared
  * (MP_W_HURT, added up for the level) and that player's own game takes it as a hit. Off, it can't be hit. */
+/* ---- co-op enemies (#203) -------------------------------------------------------------------- */
+
+/* The host's choice: each enemy a level adds comes twice. Every game makes the same second one, named after the first
+ * with a "+" (so a death of it is shared like any other), from the same model type and startup script. It is active
+ * while the first is, and is put beside the first once both are. */
+static int mpg_coop_on(void)
+{
+    return mpg.net.cfg.role == MP_HOST ? mpg.net.cfg.coop_enemies : mpg.net.host_coop_enemies;
+}
+
+/* The game's AddCharacter (0x5C9B20) was called: a level adds a character. The Windows hook and DCotE Recomp call this
+ * before the game adds it. Characters this code adds (other players, second enemies) and the player aren't kept. */
+static void mpg_character_added(int player, const char *name, const char *script, const char *model)
+{
+    struct MpAdded *a;
+    if (!mpg.on || mpg.adding || player || !name || !script || !model || !mpg_coop_on() || !strncmp(name, "MpPlayer", 8))
+        return;
+    if (mpg.added_count >= MPG_ADDED_MAX || strlen(name) + 2 > sizeof a->name || strlen(model) + 2 > MPG_MODEL_NAME ||
+        strlen(script) + 1 > sizeof a->script)
+        return;
+    a = &mpg.added[mpg.added_count++];
+    memset(a, 0, sizeof *a);
+    snprintf(a->name, sizeof a->name, "%s", name);
+    snprintf(a->script, sizeof a->script, "%s", script);
+    snprintf(a->model, sizeof a->model, "%s", model);
+    a->twin = -1;
+}
+
+/* the character in use with this name, or 0 */
+static uint32_t mpg_char_named(const char *name)
+{
+    int i;
+    for (i = 0; i < MPG_CHAR_COUNT; i++) {
+        uint32_t c = mpg_char(i);
+        char here[MPG_ADDED_NAME];
+        if (!(mpg.ops.rd32(c) & 0xFF))
+            continue;
+        mpg_char_name(c, here, sizeof here);
+        if (!strcmp(here, name))
+            return c;
+    }
+    return 0;
+}
+
+/* in the registry's list of active characters (0x5C9960 puts its place there) */
+static int mpg_char_active(uint32_t c)
+{
+    uint32_t place = (c - MPG_CHARS) / MPG_CHAR_SIZE, count = mpg.ops.rd32(MPG_ACTIVE_COUNT), i;
+    for (i = 0; i < count && i < MPG_CHAR_COUNT; i++)
+        if (mpg.ops.rd32(MPG_ACTIVE_LIST + 4 * i) == place)
+            return 1;
+    return 0;
+}
+
+/* the type and variant CreateModel gave this model in this level (0x5C9C50 reads the same table); 0 if none */
+static int mpg_model_kind(const char *model, int *type, int *variant)
+{
+    uint32_t count = mpg.ops.rd32(MPG_MODEL_COUNT), i, k;
+    for (i = 0; i < count && i < MPG_MODEL_MAX; i++) {
+        uint32_t at = MPG_MODELS + i * MPG_MODEL_SIZE;
+        for (k = 0; k < MPG_MODEL_NAME; k++) {
+            uint32_t v = mpg.ops.rd32(at + k) & 0xFF;
+            if (v != (uint32_t)(unsigned char)model[k])
+                break;
+            if (!v) {
+                *type = (int32_t)mpg.ops.rd32(at + MPG_MODEL_NAME);
+                *variant = (int32_t)mpg.ops.rd32(at + MPG_MODEL_NAME + 4);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int mpg_chars_used(void)
+{
+    int i, used = 0;
+    for (i = 0; i < MPG_CHAR_COUNT; i++)
+        used += (mpg.ops.rd32(mpg_char(i)) & 0xFF) != 0;
+    return used;
+}
+
+static void mpg_coop_enemies(uint32_t now)
+{
+    int i;
+    if (!mpg_coop_on())
+        return;
+    for (i = 0; i < mpg.added_count; i++) {
+        struct MpAdded *a = &mpg.added[i];
+        uint32_t c, t;
+        if (a->skip)
+            continue;
+        if (!a->at) {
+            a->at = now ? now : 1;
+            continue;
+        }
+        c = mpg_char_named(a->name);
+        if (a->twin < 0) {
+            char name[MPG_ADDED_NAME + 1], model[MPG_MODEL_NAME + 1];   /* a->name and a->model leave room for the + */
+            int type, variant;
+            uint32_t death;
+            if (now - a->at < MPG_TWIN_WAIT_MS)
+                continue;   /* its startup script sets whether it is an enemy */
+            if (!c) {
+                if (now - a->at > MPG_TWIN_GIVE_UP_MS)
+                    a->skip = 1;
+                continue;
+            }
+            death = mpg.ops.rd32(c + MPG_CHAR_DEATH);
+            if ((death && (mpg.ops.rd32(death) & 0xFF)) || !(mpg.ops.rdf(c + MPG_CHAR_FRIENDLY) < 0.5f) ||
+                !(mpg.ops.rdf(c + MPG_CHAR_AI_TARGET) >= 0.5f)) {
+                a->skip = 1;   /* dead, a friend, or not something to fight */
+                continue;
+            }
+            if (mpg_chars_used() + MP_MAX_PLAYERS >= MPG_CHAR_COUNT ||
+                mpg.ops.rd32(MPG_MODEL_COUNT) + 1 + MP_MAX_PLAYERS > MPG_MODEL_MAX)
+                continue;   /* room is kept for the other players' characters; a character may go later */
+            if (!mpg_model_kind(a->model, &type, &variant)) {
+                mpg_say("%s: its model %s isn't in this level's models, no second one", a->name, a->model);
+                a->skip = 1;
+                continue;
+            }
+            snprintf(name, sizeof name, "%s+", a->name);
+            snprintf(model, sizeof model, "%s+", a->model);
+            mpg.adding = 1;
+            if (!mpg_model_kind(model, &type, &variant))
+                mpg.ops.create_model(model, type, variant);
+            a->twin = mpg.ops.add_character(name, a->script, model);
+            mpg.adding = 0;
+            if (a->twin < 0) {
+                mpg_say("%s: no room for a second one", a->name);
+                a->skip = 1;
+                continue;
+            }
+            a->made = now ? now : 1;
+            mpg_say("co-op enemies: %s comes twice, as %s", a->name, name);
+            continue;
+        }
+        t = mpg_find(a->twin);
+        if (!t) {
+            a->skip = 1;   /* the level took it away */
+            continue;
+        }
+        if ((c && mpg_char_active(c)) != mpg_char_active(t)) {
+            if (c && mpg_char_active(c))
+                mpg.ops.activate(a->twin);
+            else
+                mpg.ops.deactivate(a->twin);
+        }
+        if (!a->placed && c && mpg_char_active(c) && mpg_char_active(t) && now - a->made >= MPG_TWIN_WAIT_MS &&
+            mpg.ops.rd32(t + MPG_CHAR_MOVER)) {
+            MpVec at;
+            if (mpg_position(c, &at) && mpg_placed(at)) {
+                at.x += MPG_TWIN_APART;
+                mpg_point(at);
+                mpg.ops.teleport(mpg.ops.rd32(t + MPG_CHAR_MOVER), mpg.ops.point);
+                a->placed = 1;
+            }
+        }
+    }
+}
+
 static void mpg_friendly_fire(uint32_t player, uint32_t now)
 {
     int i, on = mpg.net.cfg.role == MP_HOST ? mpg.net.cfg.friendly_fire : mpg.net.host_friendly_fire;
@@ -1880,6 +2064,7 @@ static void mpg_frame(uint32_t now)
     if (state) {
         mpg_events_frame(player, now);
         mpg_friendly_fire(player, now);
+        mpg_coop_enemies(now);
     }
     mpg_write_status(now, state != NULL);
     if (state && now - mpg.last_log >= 5000) {

@@ -298,6 +298,32 @@ void I_coc_pool_size(CPU *c)
     }
 }
 
+// copies a string of guest memory, up to size - 1 bytes; 0 if it has no end there
+static int mp_guest_string(uint32_t at, char *out, size_t size)
+{
+    size_t i;
+    if (!at)
+        return 0;
+    for (i = 0; i + 1 < size; i++) {
+        out[i] = (char)rd8(at + (uint32_t)i);
+        if (!out[i])
+            return 1;
+    }
+    return 0;
+}
+
+// 0x5C9B20 (player, name, script, model): the registry's AddCharacter. Co-op enemies keep what a level adds, to make a
+// second of each enemy (#203, mpg_character_added).
+void I_coc_add_character(CPU *c)
+{
+    char name[64], script[260], model[64];
+    if (!mpg.on)
+        return;
+    if (mp_guest_string((uint32_t)ARG(1), name, sizeof name) && mp_guest_string((uint32_t)ARG(2), script, sizeof script) &&
+        mp_guest_string((uint32_t)ARG(3), model, sizeof model))
+        mpg_character_added((int)(ARG(0) & 0xFF), name, script, model);
+}
+
 void coc_mp_frame(void)
 {
     if (mpg.on) mpg_frame(now_ms());
