@@ -184,34 +184,41 @@ typedef struct {
  * The numbers are the game's own (the dispatcher 0x608BC0 and its handlers' names), not the script compiler's.
  * Left out: doors' open, closed and locked (shared already: mpg_doors), the player's sanity (Sm*), and the ones that
  * act on the whole level (EnableTriggers, EnablePhysics) or once (ForceDoorOpen, SetDoorNextBreakStage).
- * MPG_WC_NAME_NUMBER: (name, number). MPG_WC_NAME_TWO: (name, number, number). */
+ * MPG_WC_NAME_NUMBER: (name, number). MPG_WC_NAME_TWO: (name, number, number).
+ * The last rows are the scripts' world globals (#232): what one game's scripts decided ("Cultist1_Dead") the others'
+ * scripts read too. MPG_WC_GLOBAL: a global, kept to this game when its name is a player's own (mpg_global_mine).
+ * MPG_WC_ENTRY: (array, index, number), shared per entry. MPG_WC_EVERY_LEVEL: kept across levels (persistent). */
 enum { MPG_WC_NAME_NUMBER = 1, MPG_WC_NAME_TWO = 2 };
-static const struct { uint16_t id; uint8_t shape; const char *name; } mpg_world_commands[] = {
-    { 240, MPG_WC_NAME_NUMBER, "SetDoorAutoClose" },        { 315, MPG_WC_NAME_NUMBER, "RigidBodyShow" },
-    { 316, MPG_WC_NAME_NUMBER, "SetDoorBreakStage" },       { 317, MPG_WC_NAME_NUMBER, "SetDoorBoltLock" },
-    { 318, MPG_WC_NAME_NUMBER, "SetDoorBoltEnable" },       { 319, MPG_WC_NAME_NUMBER, "SetLadderEnable" },
-    { 324, MPG_WC_NAME_NUMBER, "CullGeometry" },            { 334, MPG_WC_NAME_NUMBER, "EnablePlanarTrigger" },
-    { 335, MPG_WC_NAME_NUMBER, "EnableCylinderTrigger" },   { 339, MPG_WC_NAME_NUMBER, "LockRigidBody" },
-    { 349, MPG_WC_NAME_NUMBER, "EnableVisibilityTrigger" }, { 356, MPG_WC_NAME_NUMBER, "SetStaticPhysicsVisible" },
-    { 357, MPG_WC_NAME_TWO, "SetStaticPhysicsCollidable" }, { 373, MPG_WC_NAME_NUMBER, "DobPickUpEnable" },
-    { 392, MPG_WC_NAME_NUMBER, "DOBParticleSystemEnable" }, { 395, MPG_WC_NAME_NUMBER, "DOBCoronaEnable" },
-    { 404, MPG_WC_NAME_NUMBER, "AnimatedPhysicsEnableCollision" }, { 425, MPG_WC_NAME_NUMBER, "AnimatedUVEnable" },
-    { 450, MPG_WC_NAME_NUMBER, "SceneryMorphEnable" },      { 470, MPG_WC_NAME_NUMBER, "SetDoorReachTargetsEnabled" },
-    { 474, MPG_WC_NAME_NUMBER, "RainEnable" },              { 478, MPG_WC_NAME_NUMBER, "EnableActionNode" },
-    { 488, MPG_WC_NAME_NUMBER, "LitterEnable" },            { 494, MPG_WC_NAME_NUMBER, "AnimatedPhysicsEnableScript" },
-    { 497, MPG_WC_NAME_NUMBER, "SetLightOn" },              { 500, MPG_WC_NAME_NUMBER, "EnableAnimatedReachTarget" },
-    { 501, MPG_WC_NAME_NUMBER, "EnableAnimatedReachTargetMulti" }, { 508, MPG_WC_NAME_NUMBER, "EnableShootTrigger" },
-    { 548, MPG_WC_NAME_NUMBER, "TaggedGeomCull" },          { 603, MPG_WC_NAME_NUMBER, "PsSetActive" },
-    { 617, MPG_WC_NAME_NUMBER, "SetStarfishActive" },       { 619, MPG_WC_NAME_NUMBER, "EnableLaserBeam" },
-    { 621, MPG_WC_NAME_NUMBER, "EnableSafeDOB" },           { 626, MPG_WC_NAME_NUMBER, "EnableBonusPickup" },
-    { 636, MPG_WC_NAME_NUMBER, "SetWaterPatchEnabled" },    { 686, MPG_WC_NAME_NUMBER, "EnableLightCone" },
-    { 688, MPG_WC_NAME_NUMBER, "EnableElderSign" },         { 693, MPG_WC_NAME_NUMBER, "SetShadowCastingNode" },
-    { 702, MPG_WC_NAME_NUMBER, "EnableActionNodePlayerAction" }, { 711, MPG_WC_NAME_NUMBER, "EnableMovingObjectForce" },
-    { 713, MPG_WC_NAME_NUMBER, "PsSetVisibility" },         { 720, MPG_WC_NAME_NUMBER, "SetDoorPhysicsEnabled" },
-    { 733, MPG_WC_NAME_NUMBER, "EnableClingTarget" },
+enum { MPG_WC_GLOBAL = 1, MPG_WC_ENTRY = 2, MPG_WC_EVERY_LEVEL = 4 };
+static const struct { uint16_t id; uint8_t shape; const char *name; uint8_t flags; } mpg_world_commands[] = {
+    { 240, MPG_WC_NAME_NUMBER, "SetDoorAutoClose", 0 },        { 315, MPG_WC_NAME_NUMBER, "RigidBodyShow", 0 },
+    { 316, MPG_WC_NAME_NUMBER, "SetDoorBreakStage", 0 },       { 317, MPG_WC_NAME_NUMBER, "SetDoorBoltLock", 0 },
+    { 318, MPG_WC_NAME_NUMBER, "SetDoorBoltEnable", 0 },       { 319, MPG_WC_NAME_NUMBER, "SetLadderEnable", 0 },
+    { 324, MPG_WC_NAME_NUMBER, "CullGeometry", 0 },            { 334, MPG_WC_NAME_NUMBER, "EnablePlanarTrigger", 0 },
+    { 335, MPG_WC_NAME_NUMBER, "EnableCylinderTrigger", 0 },   { 339, MPG_WC_NAME_NUMBER, "LockRigidBody", 0 },
+    { 349, MPG_WC_NAME_NUMBER, "EnableVisibilityTrigger", 0 }, { 356, MPG_WC_NAME_NUMBER, "SetStaticPhysicsVisible", 0 },
+    { 357, MPG_WC_NAME_TWO, "SetStaticPhysicsCollidable", 0 }, { 373, MPG_WC_NAME_NUMBER, "DobPickUpEnable", 0 },
+    { 392, MPG_WC_NAME_NUMBER, "DOBParticleSystemEnable", 0 }, { 395, MPG_WC_NAME_NUMBER, "DOBCoronaEnable", 0 },
+    { 404, MPG_WC_NAME_NUMBER, "AnimatedPhysicsEnableCollision", 0 }, { 425, MPG_WC_NAME_NUMBER, "AnimatedUVEnable", 0 },
+    { 450, MPG_WC_NAME_NUMBER, "SceneryMorphEnable", 0 },      { 470, MPG_WC_NAME_NUMBER, "SetDoorReachTargetsEnabled", 0 },
+    { 474, MPG_WC_NAME_NUMBER, "RainEnable", 0 },              { 478, MPG_WC_NAME_NUMBER, "EnableActionNode", 0 },
+    { 488, MPG_WC_NAME_NUMBER, "LitterEnable", 0 },            { 494, MPG_WC_NAME_NUMBER, "AnimatedPhysicsEnableScript", 0 },
+    { 497, MPG_WC_NAME_NUMBER, "SetLightOn", 0 },              { 500, MPG_WC_NAME_NUMBER, "EnableAnimatedReachTarget", 0 },
+    { 501, MPG_WC_NAME_NUMBER, "EnableAnimatedReachTargetMulti", 0 }, { 508, MPG_WC_NAME_NUMBER, "EnableShootTrigger", 0 },
+    { 548, MPG_WC_NAME_NUMBER, "TaggedGeomCull", 0 },          { 603, MPG_WC_NAME_NUMBER, "PsSetActive", 0 },
+    { 617, MPG_WC_NAME_NUMBER, "SetStarfishActive", 0 },       { 619, MPG_WC_NAME_NUMBER, "EnableLaserBeam", 0 },
+    { 621, MPG_WC_NAME_NUMBER, "EnableSafeDOB", 0 },           { 626, MPG_WC_NAME_NUMBER, "EnableBonusPickup", 0 },
+    { 636, MPG_WC_NAME_NUMBER, "SetWaterPatchEnabled", 0 },    { 686, MPG_WC_NAME_NUMBER, "EnableLightCone", 0 },
+    { 688, MPG_WC_NAME_NUMBER, "EnableElderSign", 0 },         { 693, MPG_WC_NAME_NUMBER, "SetShadowCastingNode", 0 },
+    { 702, MPG_WC_NAME_NUMBER, "EnableActionNodePlayerAction", 0 }, { 711, MPG_WC_NAME_NUMBER, "EnableMovingObjectForce", 0 },
+    { 713, MPG_WC_NAME_NUMBER, "PsSetVisibility", 0 },         { 720, MPG_WC_NAME_NUMBER, "SetDoorPhysicsEnabled", 0 },
+    { 733, MPG_WC_NAME_NUMBER, "EnableClingTarget", 0 },
+    { 210, MPG_WC_NAME_NUMBER, "SetGlobalInt", MPG_WC_GLOBAL },
+    { 414, MPG_WC_NAME_TWO, "SetGlobalIntArrayEntry", MPG_WC_GLOBAL | MPG_WC_ENTRY },
+    { 660, MPG_WC_NAME_NUMBER, "SetGlobalIntPersistent", MPG_WC_GLOBAL | MPG_WC_EVERY_LEVEL },
 };
 #define MPG_WC_COUNT (sizeof mpg_world_commands / sizeof *mpg_world_commands)
-#define MPG_WC_MAX 512                /* objects a level's scripts set in one game, kept to compare with the world */
+#define MPG_WC_MAX 768                /* objects and globals a level's scripts set in one game, kept to compare */
 #define MPG_WC_SETUP_MS 8000u         /* in a level this long before what its scripts set is shared: its own start */
 #define MPG_WC_NOISY 6                /* an object set to a new state more often than this ... */
 #define MPG_WC_NOISY_MS 10000u        /* ... in this long is a level's own flicker: kept to this game */
@@ -1605,6 +1612,34 @@ static int mpg_world_command_shape(uint32_t id)
     return 0;
 }
 
+static int mpg_world_command_flags(uint32_t id)
+{
+    size_t i;
+    for (i = 0; i < MPG_WC_COUNT; i++)
+        if (mpg_world_commands[i].id == id)
+            return mpg_world_commands[i].flags;
+    return 0;
+}
+
+/* A global that belongs to the player whose game set it, not to the world: what is being said or played there, its
+ * sound handles, the skip and camera state, sanity, hints (the names the project's script survey marks). */
+static int mpg_global_mine(const char *name)
+{
+    static const char *const mine[] = {
+        "speech", "sound", "snd", "handle", "phrase", "music", "sanity", "insan", "skip", "camera", "input",
+        "instruction", "playing", "subtitle", "whisper", "debug", "hint", "volume", "fade", "breath",
+    };
+    char low[MP_KEY];
+    size_t i;
+    for (i = 0; i + 1 < sizeof low && name[i]; i++)
+        low[i] = (char)mpg_lower((unsigned char)name[i]);
+    low[i] = 0;
+    for (i = 0; i < sizeof mine / sizeof *mine; i++)
+        if (strstr(low, mine[i]))
+            return 1;
+    return 0;
+}
+
 static const char *mpg_world_command_name(uint32_t id)
 {
     size_t i;
@@ -1654,12 +1689,17 @@ static int mpg_script_ran_here(const char *script)
     return 0;
 }
 
-static int mpg_world_command_key(uint32_t id, const char *name, char *key, size_t size)
+/* "<level>/<function>/<object>"; a persistent global's level is "*", an array entry's object "<array>[<index>]" */
+static int mpg_world_command_key(uint32_t id, const char *name, int32_t index, char *key, size_t size)
 {
-    int got;
+    int got, flags = mpg_world_command_flags(id);
     if (!mpg.level_now[0] || !name || !name[0])
         return 0;
-    got = snprintf(key, size, "%s/%u/%s", mpg.level_now, (unsigned)id, name);
+    if (flags & MPG_WC_ENTRY)
+        got = snprintf(key, size, "%s/%u/%s[%ld]", flags & MPG_WC_EVERY_LEVEL ? "*" : mpg.level_now, (unsigned)id,
+                       name, (long)index);
+    else
+        got = snprintf(key, size, "%s/%u/%s", flags & MPG_WC_EVERY_LEVEL ? "*" : mpg.level_now, (unsigned)id, name);
     return got > 0 && (size_t)got < size;
 }
 
@@ -1682,8 +1722,10 @@ static struct MpWc *mpg_wc_find(const char *key, int add)
     return &mpg.wc[mpg.wc_count++];
 }
 
-static int32_t mpg_world_command_value(int shape, int32_t a, int32_t b)
+static int32_t mpg_world_command_value(uint32_t id, int shape, int32_t a, int32_t b)
 {
+    if (mpg_world_command_flags(id) & MPG_WC_ENTRY)
+        return b;
     return shape == MPG_WC_NAME_TWO ? (int32_t)(((uint32_t)a & 0xFFFFu) | ((uint32_t)b << 16)) : a;
 }
 
@@ -1696,9 +1738,11 @@ static void mpg_world_command(uint32_t id, const char *script, const char *name,
     struct MpWc *w;
     int shape = mpg_world_command_shape(id), known, had, share;
     int32_t value, world = 0, before;
-    if (!mpg.on || !shape || mpg.wc_applying || !mpg_world_command_key(id, name, key, sizeof key))
+    if (!mpg.on || !shape || mpg.wc_applying || !name ||
+        ((mpg_world_command_flags(id) & MPG_WC_GLOBAL) && mpg_global_mine(name)) ||
+        !mpg_world_command_key(id, name, a, key, sizeof key))
         return;
-    value = mpg_world_command_value(shape, a, b);
+    value = mpg_world_command_value(id, shape, a, b);
     w = mpg_wc_find(key, 1);
     if (!w)
         return;
@@ -1732,7 +1776,7 @@ static void mpg_world_command(uint32_t id, const char *script, const char *name,
 /* the objects another game's scripts set that aren't so here: set the same way here */
 static void mpg_world_commands_frame(uint32_t now)
 {
-    char level[MPG_LEVEL + 1];
+    char level[MPG_LEVEL + 1], array[MP_KEY];
     size_t len;
     int i, applied = 0;
     if (!mpg.ops.vm_call || !mpg.level_now[0] || !mpg.level_since || now - mpg.level_since < MPG_WC_SETUP_MS ||
@@ -1743,23 +1787,47 @@ static void mpg_world_commands_frame(uint32_t now)
     for (i = 0; i < mpg.net.world.count && applied < MPG_WC_APPLY; i++) {
         const MpWorldEntry *e = &mpg.net.world.e[i];
         struct MpWc *w;
-        char *end;
+        char *end, *open;
         const char *name;
         unsigned long id;
-        int shape;
+        size_t skip;
+        int shape, flags;
         int32_t value = e->value, numbers[2];
-        if (e->type != MP_W_CMD || strncmp(e->key, level, len))
+        if (e->type != MP_W_CMD)
+            continue;
+        if (!strncmp(e->key, level, len))
+            skip = len;
+        else if (!strncmp(e->key, "*/", 2))
+            skip = 2;   /* a persistent global: every level */
+        else
             continue;
         mp_world_value(&mpg.net, MP_W_CMD, e->key, &value);   /* this game's own change, if the host has it yet */
-        id = strtoul(e->key + len, &end, 10);
-        if (end == e->key + len || *end != '/' || !end[1] || !(shape = mpg_world_command_shape((uint32_t)id)))
+        id = strtoul(e->key + skip, &end, 10);
+        if (end == e->key + skip || *end != '/' || !end[1] || !(shape = mpg_world_command_shape((uint32_t)id)))
+            continue;
+        flags = mpg_world_command_flags((uint32_t)id);
+        if (((flags & MPG_WC_EVERY_LEVEL) != 0) != (skip == 2))
             continue;
         name = end + 1;
+        if ((flags & MPG_WC_GLOBAL) && mpg_global_mine(name))
+            continue;
         w = mpg_wc_find(e->key, 1);
         if (!w || w->noisy || (w->changed_at && w->value == value))
             continue;
-        numbers[0] = shape == MPG_WC_NAME_TWO ? (int32_t)(int16_t)(value & 0xFFFF) : value;
-        numbers[1] = (int32_t)value >> 16;
+        if (flags & MPG_WC_ENTRY) {
+            /* "<array>[<index>]": the array's name and the index go to the function */
+            snprintf(array, sizeof array, "%s", name);
+            open = strrchr(array, '[');
+            if (!open || open == array)
+                continue;
+            *open = 0;
+            numbers[0] = (int32_t)strtol(open + 1, NULL, 10);
+            numbers[1] = value;
+            name = array;
+        } else {
+            numbers[0] = shape == MPG_WC_NAME_TWO ? (int32_t)(int16_t)(value & 0xFFFF) : value;
+            numbers[1] = (int32_t)value >> 16;
+        }
         mpg.wc_applying = 1;
         if (mpg.ops.vm_call((uint32_t)id, name, shape == MPG_WC_NAME_TWO ? 2 : 1, numbers)) {
             w->value = value;
