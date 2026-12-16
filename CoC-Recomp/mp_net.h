@@ -38,7 +38,7 @@ typedef int mp_socket;
 #define MP_NO_SOCKET (-1)
 #endif
 
-#define MP_VERSION 7
+#define MP_VERSION 8
 #define MP_PORT 39741
 #define MP_MAX_PLAYERS 4
 #define MP_NAME 24
@@ -77,8 +77,9 @@ typedef struct { float x, y, z; } MpVec;
 #define MP_WORLD_RESEND_MS 200u
 enum { MP_W_DEAD = 1, MP_W_DOOR = 2, MP_W_INT = 3, MP_W_FLOAT = 4,
        MP_W_LOCK = 5, MP_W_ITEM = 6, MP_W_SPENT = 7, MP_W_GATE = 8,
-       MP_W_TAKEN = 9 /* a pickup someone took: gone in every game (protocol 7) */ };
-#define MP_W_LAST MP_W_TAKEN
+       MP_W_TAKEN = 9 /* a pickup someone took: gone in every game (protocol 7) */,
+       MP_W_LEVEL = 10 /* a level a player went on to, its value that player's slot + 1: the others follow (protocol 8) */ };
+#define MP_W_LAST MP_W_LEVEL
 
 typedef struct {
     uint8_t type;
@@ -652,14 +653,14 @@ static uint32_t mp_world_read(MpNet *n, MpBuf *b, MpWorld *into, uint32_t have, 
             continue;
         if ((got[k].type == MP_W_LOCK && got[k].value != 0 && got[k].value != 1) ||
             ((got[k].type == MP_W_ITEM || got[k].type == MP_W_SPENT || got[k].type == MP_W_TAKEN) && got[k].value != 1) ||
-            (got[k].type == MP_W_GATE && (got[k].value < 1 || got[k].value > MP_MAX_PLAYERS)))
+            ((got[k].type == MP_W_GATE || got[k].type == MP_W_LEVEL) && (got[k].value < 1 || got[k].value > MP_MAX_PLAYERS)))
             continue;
-        if (renumber && got[k].type == MP_W_GATE)
-            got[k].value = renumber + 1;   /* the host knows which player's position belongs to the event */
+        if (renumber && (got[k].type == MP_W_GATE || got[k].type == MP_W_LEVEL))
+            got[k].value = renumber + 1;   /* the host knows which player it came from */
         if (!renumber)
             mp_world_put(n, into, got[k].type, got[k].key, got[k].value, got[k].seq);
         else if (!mp_world_value(n, got[k].type, got[k].key, &old) ||
-                 (got[k].type != MP_W_GATE && old != got[k].value))
+                 (got[k].type != MP_W_GATE && got[k].type != MP_W_LEVEL && old != got[k].value))
             mp_world_put(n, into, got[k].type, got[k].key, got[k].value, into->seq + 1);
     }
     return to;
