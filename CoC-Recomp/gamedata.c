@@ -222,6 +222,7 @@ static void rebuilt_weapons(int fd, Edits *x, off_t size, const char *file) {
     rt_log("[cheats] all weapons %s for %s", at ? "ready" : "skipped (the rebuilt script is different)", file);
 }
 static void file_opened(uint32_t handle, int fd, const char *path, int redirected) {
+    coc_mp_level_file(path);   // in a multiplayer session: which level loads (#201)
     if (coc_lighting_on()) coc_lighting_file(path, redirected);
     int level = coc_cfg.weapons || coc_cfg.difficulty || coc_cfg.cinematics;
     const char *base = strrchr(path, '/');
@@ -305,4 +306,6 @@ void coc_fixes_init(void) {
         rt_file_read = file_read;
         rt_file_closed = file_closed;
     }
+    else if (coc_mp_active())
+        rt_file_opened = file_opened;   // a multiplayer session: only to see which level loads; nothing is changed
 }

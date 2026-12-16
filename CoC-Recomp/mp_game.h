@@ -14,7 +14,9 @@
  *   3. Each other player is a character of the game's own, made the way a level's script makes one: CreateModel,
  *      AddCharacter and ActivateCharacter. It walks or runs to where that player is with the same call as the script
  *      function MoveToPositionWithoutSuspend, so the game animates it. Far away, it is teleported.
- *   4. A new level clears the characters (mpg_new_level); they are made again once the player is in the level.
+ *   4. A new level clears the characters (mpg_new_level); they are made again once the player is in the level. Which
+ *      level it is comes from the level file the game opened (mpg_level_file): a level the code doesn't know gets no
+ *      characters for the other players (#201).
  *
  * The runtime gives the game's functions and memory through MpGameOps. Addresses are of the GOG 1.0(A) exe, also
  * after Steam has unlocked its copy. */
@@ -69,6 +71,7 @@
 #define MPG_MODEL_COUNT 0x008AAE08u   /* models made with CreateModel in this level, at most 50 */
 #define MPG_MODEL_MAX 50u
 
+#define MPG_LEVEL 48                  /* the longest level name, with its end: MISC03_ASYLUM_CUTSCENE_FEDS is 27 */
 #define MPG_SPAWN_MS 1500u            /* in the level this long before the others appear */
 #define MPG_ORDER_MS 100u             /* a new walking order at most this often */
 #define MPG_CLOSE 30.0f               /* nearer than this: no new order */
@@ -161,6 +164,13 @@ typedef struct {
     uint32_t woken;             /* when the game was last told it has the focus */
     uint32_t level_since;       /* when the player was first seen in this level; 0 not yet */
     int level_count;            /* new levels so far, for unique model names */
+    char level_now[MPG_LEVEL];   /* the level this game plays: the session's at first, then the one of the last level
+                                   file the game opened; "" when that isn't known (#201) */
+    int level_changed;          /* a new level has begun since the session's first one */
+    char level_next[MPG_LEVEL]; /* the level of the last level file the game opened (mpg_level_file), "" for one with
+                                   a name too long */
+    volatile int level_files;   /* level files opened in this session, perhaps on another thread */
+    int level_files_seen;       /* level_files when the level was last taken from level_next */
     MpRemote remote[MP_MAX_PLAYERS];
     MpVec last_pos;
     uint32_t last_pos_time;
@@ -306,6 +316,7 @@ static int mpg_begin(const MpGameOps *ops, const MpConfig *cfg)
     mpg.started_at = time(NULL);
     for (i = 0; i < MP_MAX_PLAYERS; i++)
         mpg.remote[i].id = -1;
+    snprintf(mpg.level_now, sizeof mpg.level_now, "%s", cfg->level);
     mpg_say("multiplayer, protocol version %d: %s as %s, level %s", MP_VERSION,
             cfg->role == MP_HOST ? "hosting" : "joining", cfg->name, cfg->level);
     if (!mp_open(&mpg.net, cfg, mpg_log_line)) {
@@ -379,6 +390,7 @@ static void mpg_new_level(void)
     }
     mpg.level_since = 0;
     mpg.level_count++;
+    mpg.level_changed = 1;
     memset(mpg.kill_tried, 0, sizeof mpg.kill_tried);
     mpg.door_count = 0;
     mpg.door_scan = 0;
@@ -387,6 +399,82 @@ static void mpg_new_level(void)
     memset(mpg.gate_script_started, 0, sizeof mpg.gate_script_started);
     memset(mpg.item_held, 0, sizeof mpg.item_held);
     memset(mpg.pickup_hidden, 0, sizeof mpg.pickup_hidden);
+}
+
+static int mpg_lower(int c) { return c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c; }
+
+/* The name of a level, as the session file has it: 01_HOUSE, MISC02_JACKS_OFFICE_CUTSCENE */
+static int mpg_level_name_ok(const char *name)
+{
+    size_t i;
+    if (!(name[0] >= '0' && name[0] <= '9') && strncmp(name, "MISC", 4))
+        return 0;
+    for (i = 0; name[i]; i++)
+        if (!((name[i] >= 'A' && name[i] <= 'Z') || (name[i] >= '0' && name[i] <= '9') || name[i] == '_'))
+            return 0;
+    return i > 0 && i < MPG_LEVEL;
+}
+
+/* The game opened a file. A level's file in the Scripts folder ("..\Scripts\02_streets_one.bat") is the level that
+ * loads next (#201). Called from the game's file opens, perhaps on another thread: only level_next and level_files
+ * change here, and mpg_level_begins takes them on the game's thread. */
+static void mpg_level_file(const char *path)
+{
+    static const char folder[] = "scripts";
+    const char *base;
+    char name[MPG_LEVEL];
+    size_t n, i, at;
+    int long_name;
+    if (!mpg.on || !path)
+        return;
+    at = strlen(path);
+    while (at > 0 && path[at - 1] != '/' && path[at - 1] != '\\')
+        at--;
+    base = path + at;
+    /* the folder before it: "scripts" and a separator, at the start or after another separator */
+    if (at < sizeof folder || (at > sizeof folder && path[at - sizeof folder - 1] != '/' &&
+                               path[at - sizeof folder - 1] != '\\'))
+        return;
+    for (i = 0; i < sizeof folder - 1; i++)
+        if (mpg_lower((unsigned char)path[at - sizeof folder + i]) != folder[i])
+            return;
+    n = strlen(base);
+    if (n < 5 || base[n - 4] != '.' || mpg_lower((unsigned char)base[n - 3]) != 'b' ||
+        mpg_lower((unsigned char)base[n - 2]) != 'a' || mpg_lower((unsigned char)base[n - 1]) != 't')
+        return;
+    long_name = n - 4 >= sizeof name;   /* a level all the same, whose name doesn't fit: a level not known */
+    for (i = 0; i < n - 4 && i < sizeof name - 1; i++)
+        name[i] = (char)(base[i] >= 'a' && base[i] <= 'z' ? base[i] - 'a' + 'A' : base[i]);
+    name[i] = 0;
+    if (long_name ? !((name[0] >= '0' && name[0] <= '9') || !strncmp(name, "MISC", 4)) : !mpg_level_name_ok(name))
+        return;
+    if (long_name)
+        name[0] = 0;
+    memcpy(mpg.level_next, name, sizeof name);
+    mpg.level_files++;
+}
+
+/* The player is in a level: which one it is. The last level file the game opened, or, when a new level began and the
+ * game never said which level it opened, none: a level isn't the session's just because the session began there. */
+static void mpg_level_begins(void)
+{
+    int files = mpg.level_files;
+    if (files != mpg.level_files_seen) {
+        char next[MPG_LEVEL];
+        mpg.level_files_seen = files;
+        memcpy(next, (const char *)mpg.level_next, sizeof next);
+        next[sizeof next - 1] = 0;
+        if (!mpg_level_name_ok(next))
+            next[0] = 0;
+        if (strcmp(next, mpg.level_now))
+            mpg_say(next[0] ? "in level %s" : "in a level with a name this code doesn't take%s", next);
+        snprintf(mpg.level_now, sizeof mpg.level_now, "%s", next);
+        return;
+    }
+    if (mpg.level_changed && !files && mpg.level_now[0]) {
+        mpg_say("in a new level, and the game didn't say which: the other players have no characters here");
+        mpg.level_now[0] = 0;
+    }
 }
 
 /* The size the game gives a pool of animation objects for this level (the level's StaticPools: 96 HfSkeletonAnimPlayer
@@ -455,6 +543,8 @@ static float mpg_distance(MpVec a, MpVec b)
  * else of the level's story runs on it. */
 static const char *mpg_startup_script(const char *level)
 {
+    if (!level[0])
+        return NULL;
     if (!strcmp(level, "01_HOUSE"))
         return "scripts\\01_HOUSE\\Stage1Hybrids.hfs";
     return NULL;
@@ -464,12 +554,13 @@ static void mpg_spawn(int slot, MpVec at, uint32_t now)
 {
     MpRemote *r = &mpg.remote[slot];
     char model[32], name[32];
-    const char *script = mpg_startup_script(mpg.net.cfg.level);
+    const char *script = mpg_startup_script(mpg.level_now);
     uint32_t c;
     r->retry = now + 3000;
     if (!script) {
         if (!r->model_made)
-            mpg_say("player %d can't be shown: %s has no character for other players yet", slot, mpg.net.cfg.level);
+            mpg_say("player %d can't be shown: %s has no character for other players yet", slot,
+                    mpg.level_now[0] ? mpg.level_now : "this level");
         r->model_made = 1;
         return;
     }
@@ -636,7 +727,7 @@ static int mpg_char_key(int index, char *key, size_t size)
     mpg_char_name(c, name, sizeof name);
     if (!name[0] || !strcmp(name, "Player") || !strncmp(name, "MpPlayer", 8))
         return 0;
-    return snprintf(key, size, "%s/%s", mpg.net.cfg.level, name) < (int)size;
+    return mpg.level_now[0] && snprintf(key, size, "%s/%s", mpg.level_now, name) < (int)size;
 }
 
 /* a std::string of MSVC 8 at 'at': its text, up to size - 1 */
@@ -697,7 +788,7 @@ static void mpg_scan_doors(void)
         if (dob && mpg.ops.rd32(dob) == MPG_DOOR_VTABLE && mpg.door_count < MPG_DOOR_MAX) {
             char name[MP_KEY];
             mpg_string(node + 0xC, name, sizeof name);
-            if (name[0] && snprintf(mpg.doors[mpg.door_count].name, MP_KEY, "%s/%s", mpg.net.cfg.level, name) < MP_KEY) {
+            if (name[0] && snprintf(mpg.doors[mpg.door_count].name, MP_KEY, "%s/%s", mpg.level_now, name) < MP_KEY) {
                 int k;
                 mpg.doors[mpg.door_count].at = dob;
                 mpg.doors[mpg.door_count].moved = 0;
@@ -720,7 +811,7 @@ static void mpg_scan_doors(void)
             uint32_t at;
             mpg_string(node + 0xC, name, sizeof name);
             if (name[0] && (at = mpg.ops.find_object(MPG_PICKUP, name)) != 0 &&
-                snprintf(p->key, MP_KEY, "%s/%s", mpg.net.cfg.level, name) < MP_KEY) {
+                snprintf(p->key, MP_KEY, "%s/%s", mpg.level_now, name) < MP_KEY) {
                 int k;
                 memcpy(p->name, name, sizeof name);
                 p->at = at;
@@ -792,7 +883,7 @@ static void mpg_world_lock(struct MpDoor *door)
 static void mpg_world_items(void)
 {
     size_t i;
-    if (!mpg.ops.inventory || strcmp(mpg.net.cfg.level, "01_HOUSE"))
+    if (!mpg.ops.inventory || strcmp(mpg.level_now, "01_HOUSE"))
         return;
     for (i = 0; i < MPG_ITEM_COUNT; i++) {
         const char *name = mpg_story_items[i].name;
@@ -870,7 +961,7 @@ static void mpg_world_doors(uint32_t now)
 static void mpg_world(uint32_t now)
 {
     int i;
-    if (now - mpg.last_world < MPG_WORLD_MS)
+    if (now - mpg.last_world < MPG_WORLD_MS || !mpg.level_now[0])   /* a level not known: its names could be another's */
         return;
     mpg.last_world = now;
     mpg_world_doors(now);
@@ -1044,7 +1135,7 @@ static void mpg_progress(uint32_t player, MpVec here, uint32_t now)
     mpg.catchup_down = pressed;
     if (!player || !mpg.level_since || now - mpg.level_since < MPG_SPAWN_MS ||
         mpg.ops.rd32(MPG_MENU_SHOWN) || (mpg.ops.rd32(MPG_INPUT_PAUSED) & 0xff) ||
-        (death && (mpg.ops.rd32(death) & 0xff)) || strcmp(mpg.net.cfg.level, "01_HOUSE"))
+        (death && (mpg.ops.rd32(death) & 0xff)) || strcmp(mpg.level_now, "01_HOUSE"))
         return;
     for (i = 0; i < MPG_GATE_COUNT; i++) {
         int32_t source;
@@ -1244,8 +1335,10 @@ static void mpg_frame(uint32_t now)
         if (sqrtf(mine.vel.x * mine.vel.x + mine.vel.y * mine.vel.y) > MPG_RUN)
             mine.flags |= MP_RUNNING;
         state = &mine;
-        if (!mpg.level_since)
+        if (!mpg.level_since) {
             mpg.level_since = now ? now : 1;
+            mpg_level_begins();
+        }
         mpg.last_seen = now;
     } else if (mpg.level_since && now - mpg.last_seen > 1000) {
         /* no player for a second: a new level is loading, and its characters are new */
