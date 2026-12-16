@@ -63,6 +63,10 @@
 #define MPG_STANDIN_HEALTH 100000.0f  /* another player's character keeps this much Health, so no hit kills it (#204) */
 #define MPG_HURT_SCALE 1000.0f        /* MP_W_HURT counts thousandths of a player's health */
 #define MPG_CHAR_ACTOR 0x168u         /* [[character+0x168]]: its actor, which keeps the facing (GetCharacterOrientation) */
+#define MPG_ACTOR_MESH 4u             /* the actor's navigation mesh, an index into MPG_NAV_MESHES; -1 for none */
+#define MPG_NAV_MESHES 0x0078E124u    /* [0x78E108+0x1C]: the level's navigation meshes, data at +0 and count at +0xC.
+                                         The AI (0x4A6FA0) reads [mesh+0x10] with no check, so a character whose mesh is
+                                         -1 or gone (null) crashes the game at 0x4A6FD4 (#226) */
 #define MPG_ACTOR_TURN_TO 0x40u       /* the actor's facing to turn to, in radians; the AI sets it to the way it walks */
 #define MPG_ACTOR_TURN 0x44u          /* the same, on its way: the game turns the facing towards these two */
 #define MPG_ACTOR_YAW 0x48u           /* the facing in radians: the direction is (sin, cos), as 0x590DD0 makes it */
@@ -187,18 +191,24 @@ static const struct { const char *name, *pickup; } mpg_story_items[] = {
  * the player whose game played it first. Otherwise a switch (the Yith door): the world holds its last value, and a
  * game whose value differs runs the script, which turns it over. bring: the player is brought to the one who set it off
  * first (the end of 01 House, whose cutscene is the player's own arms at the panel). In order: an event waits for the
- * ones before it that the world has and this game hasn't played yet (the crystal goes in before the gate opens). */
-static const struct { const char *level, *global, *script; int once, bring; } mpg_events[] = {
+ * ones before it that the world has and this game hasn't played yet (the crystal goes in before the gate opens).
+ * lift: in place of a script, the static physics barrier of this name is turned off (not collidable, as
+ * D_SetStaticPhysicsCollidable(name, 0, 0)), at least MPG_EVENT_SETTLE_MS after this game last ran an event's script:
+ * the event's own script is a cutscene the other players shouldn't be put in. */
+static const struct { const char *level, *global, *script; int once, bring; const char *lift; } mpg_events[] = {
     /* the yard: the cultist runs round the corner, the police fire, a policeman is shot and time slows (HorrorSequence) */
-    { "01_HOUSE", "Gun_Battle_Started", "01_HOUSE/Corner_Cultist_Run.hfs", 1, 0 },
+    { "01_HOUSE", "Gun_Battle_Started", "01_HOUSE/Corner_Cultist_Run.hfs", 1, 0, NULL },
+    /* the policeman's instructions after the fight (Police1InstructPlayer): they lift the barrier at the top of the
+     * front steps that the fight put up (#227). The global is 1 while they play, 0 again after */
+    { "01_HOUSE", "Disable_Police1Action", NULL, 1, 0, "SP_TOP_STEPS_01" },
     /* the autopsy room's button: the cultist on the table is electrocuted, and the crystal can be taken */
-    { "01_HOUSE", "nElectrocuting", "01_HOUSE/ActionNodeScripts/AutopsyRoom/Play_Autopsy_Cultist.hfs", 1, 0 },
+    { "01_HOUSE", "nElectrocuting", "01_HOUSE/ActionNodeScripts/AutopsyRoom/Play_Autopsy_Cultist.hfs", 1, 0, NULL },
     /* the button of the door to the Yithian machine: opens and closes it */
-    { "01_HOUSE", "Yith_Door_Status", "01_HOUSE/ActionNodeScripts/AnimationControl/Yith_Door_Open.hfs", 0, 0 },
+    { "01_HOUSE", "Yith_Door_Status", "01_HOUSE/ActionNodeScripts/AnimationControl/Yith_Door_Open.hfs", 0, 0, NULL },
     /* the crystal goes into the machine's slot */
-    { "01_HOUSE", "Crystal_Inserted", "01_HOUSE/ActionNodeScripts/Teleporter/UseCrystal.hfs", 1, 0 },
+    { "01_HOUSE", "Crystal_Inserted", "01_HOUSE/ActionNodeScripts/Teleporter/UseCrystal.hfs", 1, 0, NULL },
     /* the machine's last button: the gate opens, its cutscene plays, and the next level loads */
-    { "01_HOUSE", "Yithian_Cutscene_Skip", "01_HOUSE/ActionNodeScripts/Teleporter/ActivateGate.hfs", 1, 1 },
+    { "01_HOUSE", "Yithian_Cutscene_Skip", "01_HOUSE/ActionNodeScripts/Teleporter/ActivateGate.hfs", 1, 1, NULL },
 };
 #define MPG_EVENT_COUNT (sizeof mpg_events / sizeof *mpg_events)
 #define MPG_EVENT_SETTLE_MS 3000u     /* after a switch's script was run here: this long before its value is compared */
@@ -291,6 +301,7 @@ typedef struct {
     uint8_t event_read[MPG_EVENT_COUNT];        /* ... once it has been read in this level */
     uint32_t event_settle[MPG_EVENT_COUNT];     /* a switch: its script was run here, and its value is left until then */
     uint32_t last_events;
+    uint32_t event_script_at;                   /* when this game last ran an event's script, 0 for not in this level */
     int hurt_ready;                             /* the hits on this player were counted when this level began ... */
     int32_t hurt_taken[MP_MAX_PLAYERS];         /* ... and, from each other player, how many of them it has taken */
     int catchup_down;
@@ -533,6 +544,7 @@ static void mpg_new_level(void)
     memset(mpg.item_held, 0, sizeof mpg.item_held);
     memset(mpg.pickup_hidden, 0, sizeof mpg.pickup_hidden);
     memset(mpg.event_done, 0, sizeof mpg.event_done);
+    mpg.event_script_at = 0;
     memset(mpg.event_settle, 0, sizeof mpg.event_settle);
     memset(mpg.event_read, 0, sizeof mpg.event_read);
     mpg.objects_seen = 0;
@@ -780,6 +792,23 @@ static void mpg_face(uint32_t c, const MpState *s)
     mpg.ops.wrf(actor + MPG_ACTOR_TURN, to);
 }
 
+/* 0 when the character's navigation mesh is none or gone (#226): the game's AI would crash on it. 1 when it is there,
+ * or when there is nothing to check (no actor yet, no mesh list) */
+static int mpg_nav_ok(uint32_t c)
+{
+    uint32_t actor = mpg.ops.rd32(c + MPG_CHAR_ACTOR), mesh, list, data;
+    if (!actor || !(actor = mpg.ops.rd32(actor)))
+        return 1;
+    mesh = mpg.ops.rd32(actor + MPG_ACTOR_MESH);
+    list = mpg.ops.rd32(MPG_NAV_MESHES);
+    if (!list)
+        return 1;
+    if (mesh == 0xFFFFFFFFu)
+        return 0;
+    data = mpg.ops.rd32(list);
+    return data && mesh < mpg.ops.rd32(list + 0xC) && mpg.ops.rd32(data + 4u * mesh) != 0;
+}
+
 static void mpg_drive(int slot, const MpState *s, uint32_t now)
 {
     MpRemote *r = &mpg.remote[slot];
@@ -792,6 +821,26 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
         mpg_say("player %d: the character is gone, making a new one", slot);
         r->id = -1;
         r->retry = now + 3000;
+        return;
+    }
+    if (!mpg_nav_ok(c)) {
+        /* the ground under it was taken away (01 House's stairs fall) or it was never on any: the game's AI would crash
+         * on it (#226), so it goes before the AI's next turn and is made again where its player is */
+        mpg_say("player %d: the character has no ground the game can find (navigation mesh %ld), making it again", slot,
+                (long)(int32_t)mpg.ops.rd32(mpg.ops.rd32(mpg.ops.rd32(c + MPG_CHAR_ACTOR)) + MPG_ACTOR_MESH));
+        mpg.ops.deactivate(r->id);
+        /* made again a moment ago and no ground again (its player stands where there is none): wait longer, since each
+         * new character takes a model of the level's 50 */
+        r->retry = now + (r->remade_at && now - r->remade_at < MPG_REMAKE_MS ? MPG_REMAKE_MS : MPG_GONE_WAIT_MS);
+        r->remakes++;
+        r->remade_at = now ? now : 1;
+        r->tp_undone = 0;
+        r->tp_at = 0;
+        r->walking = 0;
+        r->model_made = 0;
+        r->gone_id = r->id;
+        r->gone_at = now ? now : 1;
+        r->id = -1;
         return;
     }
     mpg_face(c, s);
@@ -1521,6 +1570,17 @@ static void mpg_events_frame(uint32_t player, uint32_t now)
                 waiting = 1;
                 continue;
             }
+            if (mpg_events[i].lift) {
+                if (mpg.event_script_at && now - mpg.event_script_at < MPG_EVENT_SETTLE_MS) {
+                    waiting = 1;   /* the script before it may not have put the barrier up yet */
+                    continue;
+                }
+                if (mpg.ops.scene_object)
+                    mpg.ops.scene_object(MPG_SCENE_STATIC, mpg_events[i].lift);
+                mpg.event_done[i] = 1;
+                mpg_say("event %s happened in player %d's game: lifted %s here", key, world - 1, mpg_events[i].lift);
+                return;
+            }
             if (mpg_events[i].bring) {
                 MpVec target;
                 if (mpg_follow_position(world - 1, now, 1, &target) && mpg_move_player(target))
@@ -1531,6 +1591,7 @@ static void mpg_events_frame(uint32_t player, uint32_t now)
                 continue;
             }
             mpg.event_done[i] = 1;
+            mpg.event_script_at = now ? now : 1;
             mpg_say("event %s happened in player %d's game: played here", key, world - 1);
             return;   /* one script a turn: the next waits for the game to take this one up */
         }
@@ -1562,6 +1623,7 @@ static void mpg_events_frame(uint32_t player, uint32_t now)
             continue;
         }
         mpg.event_settle[i] = (now + MPG_EVENT_SETTLE_MS) ? now + MPG_EVENT_SETTLE_MS : 1;
+        mpg.event_script_at = now ? now : 1;
         mpg_say("event %s is %ld in another game and %ld here: turned here", key, (long)world, (long)here);
         return;
     }
@@ -1711,6 +1773,12 @@ static void mpg_coop_enemies(uint32_t now)
         t = mpg_find(a->twin);
         if (!t) {
             a->skip = 1;   /* the level took it away */
+            continue;
+        }
+        if (mpg_char_active(t) && !mpg_nav_ok(t)) {
+            mpg_say("%s+: no ground the game can find, taken out (#226)", a->name);
+            mpg.ops.deactivate(a->twin);
+            a->skip = 1;
             continue;
         }
         if ((c && mpg_char_active(c)) != mpg_char_active(t)) {
