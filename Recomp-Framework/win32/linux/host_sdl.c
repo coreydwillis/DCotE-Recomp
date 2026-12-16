@@ -61,7 +61,7 @@ static void key_event(uint32_t hwnd, SDL_Scancode code, int down) {
 }
 
 // ---- windows ----
-typedef struct { uint32_t hwnd; SDL_Window *win; int w, h; } Window;   // w, h: the game's back buffer. Main thread only
+typedef struct { uint32_t hwnd; SDL_Window *win; int w, h; char title[256]; } Window;   // w, h: the game's back buffer; title: the game's. Main thread only
 static Window windows[16];
 static int nwindows;
 static Window *by_id(SDL_WindowID id) {
@@ -193,7 +193,8 @@ static void SDLCALL create_main(void *p) {
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_VULKAN | (rt_headless ? SDL_WINDOW_HIDDEN : 0);
     a->win = SDL_CreateWindow(a->title ? a->title : "", a->w, a->h, flags);
     if (!a->win) { snprintf(a->why, sizeof a->why, "%s", SDL_GetError()); return; }   // SDL keeps it for this thread only
-    windows[nwindows++] = (Window){a->hwnd, a->win, a->w, a->h};
+    windows[nwindows] = (Window){a->hwnd, a->win, a->w, a->h, ""};
+    snprintf(windows[nwindows++].title, sizeof windows[0].title, "%s", a->title ? a->title : "");
     if (rt_headless) {
         __atomic_store_n(&app_active_sent, 1, __ATOMIC_RELAXED);
         rt_post_message(a->hwnd, 0x001C, 1, 0);   // WM_ACTIVATEAPP
@@ -236,10 +237,28 @@ static void SDLCALL full_main(void *p) {
     if (w && !!(SDL_GetWindowFlags(w->win) & SDL_WINDOW_FULLSCREEN) != a->on) SDL_SetWindowFullscreen(w->win, a->on);
     free(a);
 }
+// The multiplayer line (rt_cocoa_notice): SDL draws no text, so for now it goes after the game's title. Main thread only
+static char notice_text[256];
+static void show_title(Window *w) {
+    char t[sizeof w->title + sizeof notice_text + 4];
+    if (notice_text[0]) snprintf(t, sizeof t, "%s | %s", w->title, notice_text);
+    else snprintf(t, sizeof t, "%s", w->title);
+    SDL_SetWindowTitle(w->win, t);
+}
 static void SDLCALL title_main(void *p) {
     Ask *a = p;
     Window *w = by_hwnd(a->hwnd);
-    if (w) SDL_SetWindowTitle(w->win, a->title);
+    if (w) {
+        snprintf(w->title, sizeof w->title, "%s", a->title ? a->title : "");
+        show_title(w);
+    }
+    free((void *)a->title);
+    free(a);
+}
+static void SDLCALL notice_main(void *p) {
+    Ask *a = p;
+    snprintf(notice_text, sizeof notice_text, "%s", a->title ? a->title : "");
+    for (int i = 0; i < nwindows; i++) show_title(&windows[i]);
     free((void *)a->title);
     free(a);
 }
@@ -252,6 +271,7 @@ static void later(SDL_MainThreadCallback f, Ask a) {
 void rt_cocoa_set_size(uint32_t hwnd, int w, int h) { later(size_main, (Ask){.hwnd = hwnd, .w = w, .h = h}); }
 void rt_cocoa_full_screen(uint32_t hwnd, int on) { if (!rt_headless) later(full_main, (Ask){.hwnd = hwnd, .on = on != 0}); }
 void rt_cocoa_set_title(uint32_t hwnd, const char *title) { later(title_main, (Ask){.hwnd = hwnd, .title = strdup(title)}); }
+void rt_cocoa_notice(const char *text) { later(notice_main, (Ask){.title = text && text[0] ? strdup(text) : NULL}); }
 static void SDLCALL screen_main(void *p) {
     Ask *a = p;
     const SDL_DisplayMode *m = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());

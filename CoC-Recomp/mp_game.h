@@ -64,6 +64,7 @@
 #define MPG_MENU_SHOWN 0x006C8590u    /* the menu manager (0x6C8560) +0x30: the menu on the screen, 0 for none */
 #define MPG_MENU_WAIT_MS 1000u        /* the main menu this long on the screen before the level starts */
 #define MPG_GIVE_UP_MS 30000u         /* a joining player with no answer from the host this long after the menu: give up */
+#define MPG_FLASH_MS 6000u            /* a line that a player joined or left stays on the screen this long */
 #define MPG_APP_ACTIVE 0x006C8074u    /* the game's application (0x6C8040) +0x34: it has the focus; without, it doesn't run */
 #define MPG_MODEL_COUNT 0x008AAE08u   /* models made with CreateModel in this level, at most 50 */
 #define MPG_MODEL_MAX 50u
@@ -169,6 +170,12 @@ typedef struct {
     float yaw, pitch;           /* where this player last looked */
     uint32_t waiting_said;      /* the host: when it last said it waits for another player */
     char notice[200];           /* the text on the screen (ops.notice), "" for none */
+    char roster[MP_MAX_PLAYERS][MP_NAME];   /* the other players last seen, "" for none: to say who joins and leaves */
+    int had_slot;               /* a joining player: the host has let this player in */
+    int host_lost;              /* a joining player: the host stopped answering after the level started */
+    uint32_t slot_lost_at;      /* a joining player: when the host last stopped answering; 0 while it answers */
+    char flash[200];            /* who joined or left, on the screen until flash_until */
+    uint32_t flash_until;
     uint32_t last_log;
     uint32_t last_world;                     /* when the shared world was last compared with the game */
     uint32_t kill_tried[MPG_CHAR_COUNT];     /* when a character the world says is dead was last killed here */
@@ -1077,6 +1084,77 @@ static void mpg_progress(uint32_t player, MpVec here, uint32_t now)
     }
 }
 
+/* ---- who joins and leaves ------------------------------------------------------------------- */
+
+/* A line for the screen for MPG_FLASH_MS, after any line still there (several players at once) */
+static void mpg_flash(const char *text, uint32_t now)
+{
+    size_t len = strlen(mpg.flash);
+    mpg_say("%s", text);
+    if (len && (int32_t)(mpg.flash_until - now) > 0 && len + 1 + strlen(text) < sizeof mpg.flash)
+        snprintf(mpg.flash + len, sizeof mpg.flash - len, " %s", text);
+    else
+        snprintf(mpg.flash, sizeof mpg.flash, "%s", text);
+    mpg.flash_until = (now + MPG_FLASH_MS) | 1u;
+}
+
+/* Compares the players with the last frame's. Once the level has started, a player who joins or leaves, the host who
+ * stops answering and the host who answers again are said on the screen. While the host doesn't answer, a joining
+ * player forgets everyone; they aren't said to leave, and when the host answers again only real changes are said. */
+static void mpg_players(uint32_t now)
+{
+    char text[MP_NAME + 64];
+    int i;
+    if (mpg.net.cfg.role != MP_HOST) {
+        if (mpg.net.slot < 0) {
+            /* a host that forgot this player lets it in again within a second: only a longer wait is said */
+            if (!mpg.slot_lost_at)
+                mpg.slot_lost_at = now | 1u;
+            if (mpg.had_slot && mpg.started && !mpg.host_lost && now - mpg.slot_lost_at >= 2000) {
+                mpg.host_lost = 1;
+                mpg_say("the host doesn't answer: trying to join again");
+            }
+            return;
+        }
+        mpg.had_slot = 1;
+        mpg.slot_lost_at = 0;
+        if (mpg.host_lost) {
+            mpg.host_lost = 0;
+            mpg_flash("The host answers again.", now);
+        }
+    }
+    for (i = 0; i < MP_MAX_PLAYERS; i++) {
+        const char *name = i != mpg.net.slot && mpg.net.peers[i].used ? mpg.net.peers[i].name : "";
+        if (!strcmp(name, mpg.roster[i]))
+            continue;
+        if (mpg.started && mpg.roster[i][0]) {
+            snprintf(text, sizeof text, "%s left the game.", mpg.roster[i]);
+            mpg_flash(text, now);
+        }
+        if (mpg.started && name[0]) {
+            snprintf(text, sizeof text, "%s joined the game.", name);
+            mpg_flash(text, now);
+        }
+        snprintf(mpg.roster[i], sizeof mpg.roster[i], "%s", name);
+    }
+}
+
+/* What the screen says once the level has started: a host that doesn't answer, else who joined or left */
+static void mpg_show(uint32_t now)
+{
+    char text[sizeof mpg.notice];
+    if (mpg.host_lost) {
+        snprintf(text, sizeof text, "The host%s%s%s doesn't answer. Trying to join again; close the game to stop.",
+                 mpg.roster[0][0] ? " (" : "", mpg.roster[0], mpg.roster[0][0] ? ")" : "");
+        mpg_notice(text);
+    } else if (mpg.flash[0] && (int32_t)(mpg.flash_until - now) > 0) {
+        mpg_notice(mpg.flash);
+    } else {
+        mpg.flash[0] = 0;
+        mpg_notice(NULL);
+    }
+}
+
 /* ---- each frame ------------------------------------------------------------------------------ */
 
 static void mpg_frame(uint32_t now)
@@ -1174,6 +1252,9 @@ static void mpg_frame(uint32_t now)
         mpg_new_level();
     }
     mp_update(&mpg.net, state, now);
+    mpg_players(now);
+    if (mpg.started)
+        mpg_show(now);
     if (state)
         mpg_world(now);
     mpg_progress(state ? player : 0, mine.pos, now);
