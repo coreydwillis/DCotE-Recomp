@@ -257,3 +257,8 @@ void coc_mp_frame(void)
 {
     if (mpg.on) mpg_frame(now_ms());
 }
+
+void coc_mp_level_file(const char *path)
+{
+    mpg_level_file(path);
+}
