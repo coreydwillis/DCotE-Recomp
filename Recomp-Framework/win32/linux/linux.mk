@@ -74,7 +74,8 @@ app: $(OUT)/DCoTERecomp
 	cd $(APP)/Resources/licenses && cp $(abspath ../LICENSE) Recomp-Framework-MIT.txt && cp $(abspath $(GAME)/CoCFix-MIT.txt) . && \
 	    cp $(abspath $(DEPS)/SDL3-license.txt) SDL3-zlib.txt && cp $(abspath $(DEPS)/FFmpeg-license.txt) FFmpeg-LGPL-2.1.txt && \
 	    cp $(abspath $(DEPS)/dxvk/LICENSE) DXVK-zlib.txt && cp $(abspath $(LLVM)/LICENSE.TXT) LLVM-Apache-2.0-with-LLVM-exception.txt && \
-	    cp $(abspath $(CAPSTONE_SRC)/LICENSE.TXT) Capstone-BSD.txt && cp $(abspath $(CAPSTONE_SRC)/LICENSE_LLVM.TXT) Capstone-LLVM-parts.txt
+	    cp $(abspath $(CAPSTONE_SRC)/LICENSE.TXT) Capstone-BSD.txt && cp $(abspath $(CAPSTONE_SRC)/LICENSE_LLVM.TXT) Capstone-LLVM-parts.txt && \
+	    cp $(abspath linux/notice_font_LICENSE.txt) DejaVu-Fonts-Bitstream-Vera.txt
 
 # the test
 $(OUT)/test/guest.exe: linux/tests/guest.c

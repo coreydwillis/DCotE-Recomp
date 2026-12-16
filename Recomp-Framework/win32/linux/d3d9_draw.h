@@ -1,7 +1,10 @@
 // The parts of d3d9_metal.m that change single draws and the presented picture, for Direct3D 9 through DXVK: the
-// interface in 4:3, videos in 4:3, the size of the pointer, the film grain and the brightness. Included in d3d9_linux.h.
+// interface in 4:3, videos in 4:3, the size of the pointer, the film grain, the brightness and the multiplayer line.
+// Included in d3d9_linux.h.
+#include "notice_text.h"
 extern "C" {
 int rt_draw_world;
+unsigned rt_linux_notice(char *out, size_t n);   // host_sdl.c: the multiplayer line and a number that changes with it
 
 // What the project gives and this version has no use for yet: they belong to the effects that run on Metal.
 void d3d9_enh_light_pass(uint32_t, uint32_t, uint32_t, uint32_t) {}
@@ -387,6 +390,96 @@ void ramp_apply(IDirect3DDevice9 *d) {
     d->SetRenderTarget(0, target.p);
     d->SetDepthStencilSurface(depth.p);
     ramp_pass.state->Apply();
+}
+
+// ---- the multiplayer line ----
+// SDL draws no text, so the line of the multiplayer code (rt_cocoa_notice in host_sdl.c) goes over the finished picture
+// here, after the brightness, as cocoa32.m shows it on macOS: centred, near the bottom, white on dark grey.
+struct { IDirect3DTexture9 *tex; IDirect3DStateBlock9 *state; unsigned gen, bb_w, bb_h; int w, h; bool made, failed; } notice;
+
+// before Reset and a new device
+void notice_release() {
+    if (notice.tex) notice.tex->Release();
+    if (notice.state) notice.state->Release();
+    bool failed = notice.failed;
+    notice = {};
+    notice.failed = failed;
+}
+// the picture is made again when the text or the size of the back buffer changes
+bool notice_make(IDirect3DDevice9 *d, const char *text, const D3DSURFACE_DESC &s, float k) {
+    if (notice.tex) notice.tex->Release();
+    notice.tex = nullptr;
+    std::vector<uint32_t> px;
+    int max_w = (int)(s.Width * 0.8f / k) - 2 * notice_text::PAD_X;
+    if (!notice_text::paint(text, max_w, px, notice.w, notice.h)) return true;
+    D3DLOCKED_RECT l;
+    if (FAILED(d->CreateTexture(notice.w, notice.h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &notice.tex, nullptr)) ||
+        FAILED(notice.tex->LockRect(0, &l, nullptr, 0)))
+        return false;
+    for (int y = 0; y < notice.h; y++) memcpy((char *)l.pBits + y * l.Pitch, &px[(size_t)y * notice.w], (size_t)notice.w * 4);
+    notice.tex->UnlockRect(0);
+    return true;
+}
+void notice_apply(IDirect3DDevice9 *d) {
+    char text[256];
+    unsigned gen = rt_linux_notice(text, sizeof text);
+    if (notice.failed || (!text[0] && !notice.tex)) return;
+    Ref<IDirect3DSurface9> back, target, depth;
+    D3DSURFACE_DESC s;
+    if (FAILED(d->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back.p)) || FAILED(back->GetDesc(&s))) return;
+    float k = fminf(fmaxf(s.Height / 1080.0f, 0.5f), 4.0f);   // the letters are 26 pixels high on a picture 1080 high
+    if (!notice.made || gen != notice.gen || s.Width != notice.bb_w || s.Height != notice.bb_h) {
+        notice.made = true;
+        notice.gen = gen;
+        notice.bb_w = s.Width;
+        notice.bb_h = s.Height;
+        if (!notice_make(d, text, s, k) || (!notice.state && FAILED(d->CreateStateBlock(D3DSBT_ALL, &notice.state)))) {
+            rt_log("[d3d9] the multiplayer line can't be drawn over the picture");
+            notice_release();
+            notice.failed = true;
+            return;
+        }
+    }
+    if (!notice.tex) return;
+    notice.state->Capture();
+    d->GetRenderTarget(0, &target.p);
+    d->GetDepthStencilSurface(&depth.p);
+    d->SetRenderTarget(0, back.p);   // sets the whole surface as the viewport
+    d->SetDepthStencilSurface(nullptr);
+    static const DWORD off[] = {D3DRS_ZENABLE, D3DRS_ALPHATESTENABLE, D3DRS_STENCILENABLE, D3DRS_FOGENABLE, D3DRS_LIGHTING,
+                                D3DRS_SCISSORTESTENABLE, D3DRS_SRGBWRITEENABLE, D3DRS_CLIPPLANEENABLE, D3DRS_SEPARATEALPHABLENDENABLE};
+    for (DWORD r : off) d->SetRenderState((D3DRENDERSTATETYPE)r, 0);
+    d->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    d->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
+    d->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+    d->SetRenderState(D3DRS_ALPHABLENDENABLE, 1);
+    d->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+    d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    d->SetTexture(0, notice.tex);
+    d->SetTexture(1, nullptr);
+    for (D3DSAMPLERSTATETYPE f : {D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER}) d->SetSamplerState(0, f, D3DTEXF_LINEAR);
+    d->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+    d->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, 0);
+    for (D3DSAMPLERSTATETYPE a : {D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV}) d->SetSamplerState(0, a, D3DTADDRESS_CLAMP);
+    d->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    d->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    d->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+    d->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    d->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    d->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    d->SetVertexShader(nullptr);
+    d->SetPixelShader(nullptr);
+    d->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    float w = roundf(notice.w * k), h = roundf(notice.h * k);
+    float x = roundf((s.Width - w) / 2) - 0.5f, y = roundf(s.Height - 28 * k - h) - 0.5f;
+    const float v[4][6] = {{x, y, 0, 1, 0, 0}, {x + w, y, 0, 1, 1, 0}, {x, y + h, 0, 1, 0, 1}, {x + w, y + h, 0, 1, 1, 1}};
+    if (SUCCEEDED(d->BeginScene())) { d->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof v[0]); d->EndScene(); }
+    d->SetRenderTarget(0, target.p);
+    d->SetDepthStencilSurface(depth.p);
+    notice.state->Apply();
 }
 }   // namespace
 
