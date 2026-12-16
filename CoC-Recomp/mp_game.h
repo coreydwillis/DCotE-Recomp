@@ -54,6 +54,14 @@
 #define MPG_CHAR_ID 0x48u
 #define MPG_CHAR_BODY 0x16Cu          /* its position is at +0xC (GetPositionOfCharacter) */
 #define MPG_CHAR_MOVER 0x170u         /* what TeleportToPosition and MoveToPosition work on */
+/* its CoCCharacterVariables (SetStatus) are at +0x50. A hit (0x595560) does nothing while Hittable is under 0.5, takes
+   the damage off Health, and kills the character when that comes to 0 or less */
+#define MPG_CHAR_HEALTH 0x70u         /* Health (+0x20 there) */
+#define MPG_CHAR_AI_TARGET 0x90u      /* CanBeAITarget (+0x40 there): 0, enemies don't go for it */
+#define MPG_CHAR_HITTABLE 0xC4u       /* Hittable (+0x74 there) */
+#define MPG_CHAR_FULL_HEALTH 0xD0u    /* full Health (+0x80 there), which the wounded look compares with */
+#define MPG_STANDIN_HEALTH 100000.0f  /* another player's character keeps this much Health, so no hit kills it (#204) */
+#define MPG_HURT_SCALE 1000.0f        /* MP_W_HURT counts thousandths of a player's health */
 #define MPG_CHAR_ACTOR 0x168u         /* [[character+0x168]]: its actor, which keeps the facing (GetCharacterOrientation) */
 #define MPG_ACTOR_TURN_TO 0x40u       /* the actor's facing to turn to, in radians; the AI sets it to the way it walks */
 #define MPG_ACTOR_TURN 0x44u          /* the same, on its way: the game turns the facing towards these two */
@@ -146,6 +154,9 @@ typedef struct {
                                                               scripts have set it, else 0. NULL op: no shared events */
     void (*set_difficulty)(int level);   /* 1 easy to 4 mythos, as the main menu's difficulty screen sets it
                                             (0x4B1B80's +0x668), before a level starts. NULL op: as the game has it */
+    void (*hurt_player)(float part);   /* this game's player takes a hit of this part of full health, as PlayerApplyDamage
+                                          gives it (0x580C90 on the wound manager 0x580730), a bullet in the torso.
+                                          NULL op: other players' shots don't hurt this player */
 } MpGameOps;
 
 static const struct { const char *key, *script; } mpg_gates[] = {
@@ -208,6 +219,7 @@ typedef struct {
     /* a character taken out to be made again: the new one waits until the game has let go of it (MPG_GONE_WAIT_MS) */
     int32_t gone_id;
     uint32_t gone_at;   /* 0: nothing to wait for */
+    int32_t ff_id;      /* the character whose Health was raised (MPG_STANDIN_HEALTH), -1 for none (#204) */
 } MpRemote;
 
 typedef struct {
@@ -264,6 +276,8 @@ typedef struct {
     uint8_t event_read[MPG_EVENT_COUNT];        /* ... once it has been read in this level */
     uint32_t event_settle[MPG_EVENT_COUNT];     /* a switch: its script was run here, and its value is left until then */
     uint32_t last_events;
+    int hurt_ready;                             /* the hits on this player were counted when this level began ... */
+    int32_t hurt_taken[MP_MAX_PLAYERS];         /* ... and, from each other player, how many of them it has taken */
     int catchup_down;
     int catchup_next;           /* the slot that a catch-up tries first: the one after the player last caught up to */
     time_t started_at;
@@ -358,6 +372,8 @@ static int mpg_read_session(const char *path, MpConfig *cfg, char *why, size_t w
             created = atoll(v);
         else if (!strcmp(line, "difficulty"))
             cfg->difficulty = atoi(v) >= 1 && atoi(v) <= 4 ? atoi(v) : 0;
+        else if (!strcmp(line, "friendly_fire"))
+            cfg->friendly_fire = atoi(v) == 1;
     }
     fclose(f);
     remove(path);
@@ -389,10 +405,12 @@ static int mpg_begin(const MpGameOps *ops, const MpConfig *cfg)
     mpg.ops = *ops;
     mpg.started_at = time(NULL);
     for (i = 0; i < MP_MAX_PLAYERS; i++)
-        mpg.remote[i].id = -1;
+        mpg.remote[i].id = mpg.remote[i].ff_id = -1;
     snprintf(mpg.level_now, sizeof mpg.level_now, "%s", cfg->level);
     mpg_say("multiplayer, protocol version %d: %s as %s, level %s", MP_VERSION,
             cfg->role == MP_HOST ? "hosting" : "joining", cfg->name, cfg->level);
+    if (cfg->role == MP_HOST)
+        mpg_say("friendly fire %s", cfg->friendly_fire ? "on: players' shots hurt each other" : "off");
     if (!mp_open(&mpg.net, cfg, mpg_log_line)) {
         mpg_say("multiplayer is off: %s", mpg.net.error);
         return 0;
@@ -455,6 +473,8 @@ static void mpg_menu_ready(void)
             mpg.ops.set_difficulty(d);
             mpg_say("difficulty %s, as the host chose", names[d]);
         }
+        if (mpg.net.cfg.role != MP_HOST)
+            mpg_say("friendly fire %s, as the host chose", mpg.net.host_friendly_fire ? "on" : "off");
     }
     mpg_say("starting %s", mpg.net.cfg.level);
     mpg.ops.start_level(mpg.net.cfg.level);
@@ -476,7 +496,9 @@ static void mpg_new_level(void)
         mpg.remote[i].remade_at = 0;
         mpg.remote[i].remakes = 0;
         mpg.remote[i].gone_at = 0;
+        mpg.remote[i].ff_id = -1;
     }
+    mpg.hurt_ready = 0;
     mpg.level_since = 0;
     mpg.level_count++;
     mpg.level_changed = 1;
@@ -1523,6 +1545,76 @@ static void mpg_events_frame(uint32_t player, uint32_t now)
     }
 }
 
+/* Friendly fire (#204). Another player's character here is a stand-in: it keeps so much Health that no hit kills it,
+ * and enemies leave it alone. With the host's friendly fire on, what this game's player takes off it is shared
+ * (MP_W_HURT, added up for the level) and that player's own game takes it as a hit. Off, it can't be hit. */
+static void mpg_friendly_fire(uint32_t player, uint32_t now)
+{
+    int i, on = mpg.net.cfg.role == MP_HOST ? mpg.net.cfg.friendly_fire : mpg.net.host_friendly_fire;
+    char key[MPG_LEVEL + 32];
+    uint32_t death;
+    if (!mpg.ops.rdf || !mpg.ops.wrf || !mpg.level_now[0] || strlen(mpg.level_now) + 8 >= MP_KEY || !mpg.level_since || mpg.unloading || mpg.net.slot < 0)
+        return;
+    for (i = 0; i < MP_MAX_PLAYERS; i++) {
+        MpRemote *r = &mpg.remote[i];
+        uint32_t c = i != mpg.net.slot && r->id >= 0 ? mpg_find(r->id) : 0;
+        float health, full;
+        if (!c)
+            continue;
+        if (mpg.ops.rdf(c + MPG_CHAR_AI_TARGET) != 0.0f)
+            mpg.ops.wrf(c + MPG_CHAR_AI_TARGET, 0.0f);
+        if (mpg.ops.rdf(c + MPG_CHAR_HITTABLE) != (on ? 1.0f : 0.0f))
+            mpg.ops.wrf(c + MPG_CHAR_HITTABLE, on ? 1.0f : 0.0f);
+        health = mpg.ops.rdf(c + MPG_CHAR_HEALTH);
+        if (r->ff_id != r->id || !(health > MPG_STANDIN_HEALTH * 0.5f)) {
+            /* a new character, or its script set its Health again: no hit */
+            r->ff_id = r->id;
+            mpg.ops.wrf(c + MPG_CHAR_HEALTH, MPG_STANDIN_HEALTH);
+            continue;
+        }
+        if (!(health < MPG_STANDIN_HEALTH))
+            continue;
+        mpg.ops.wrf(c + MPG_CHAR_HEALTH, MPG_STANDIN_HEALTH);
+        full = mpg.ops.rdf(c + MPG_CHAR_FULL_HEALTH);
+        if (!(full > 0.0f && full < 10000.0f))
+            full = 100.0f;
+        if (on) {
+            int32_t total = 0, add = (int32_t)((MPG_STANDIN_HEALTH - health) / full * MPG_HURT_SCALE + 0.5f);
+            if (add < 1)
+                continue;
+            if (add > (int32_t)MPG_HURT_SCALE)
+                add = (int32_t)MPG_HURT_SCALE;
+            snprintf(key, sizeof key, "%s/%d/%d", mpg.level_now, i, mpg.net.slot);
+            mp_world_value(&mpg.net, MP_W_HURT, key, &total);
+            mp_world_set(&mpg.net, MP_W_HURT, key, total + add);
+            mpg_say("hit player %d's character: %.1f%% of a player's health, shared", i, add / 10.0f);
+        }
+    }
+    /* the hits on this player, in the other games */
+    death = player ? mpg.ops.rd32(player + MPG_CHAR_DEATH) : 0;
+    for (i = 0; i < MP_MAX_PLAYERS; i++) {
+        int32_t total = 0, part;
+        if (i == mpg.net.slot)
+            continue;
+        snprintf(key, sizeof key, "%s/%d/%d", mpg.level_now, mpg.net.slot, i);
+        mp_world_value(&mpg.net, MP_W_HURT, key, &total);
+        if (!mpg.hurt_ready || total < mpg.hurt_taken[i]) {
+            mpg.hurt_taken[i] = total;   /* hits from before this player came, or from a player who had this slot */
+            continue;
+        }
+        part = total - mpg.hurt_taken[i];
+        if (!part)
+            continue;
+        mpg.hurt_taken[i] = total;
+        if (!mpg.ops.hurt_player || !player || (death && (mpg.ops.rd32(death) & 0xff)))
+            continue;
+        mpg.ops.hurt_player(part > (int32_t)MPG_HURT_SCALE ? 1.0f : part / MPG_HURT_SCALE);
+        mpg_say("player %d's shot hit this player: %.1f%% of its health", i, part / 10.0f);
+    }
+    mpg.hurt_ready = 1;
+    (void)now;
+}
+
 /* ---- who joins and leaves ------------------------------------------------------------------- */
 
 /* A line for the screen for MPG_FLASH_MS, after any line still there (several players at once) */
@@ -1785,8 +1877,10 @@ static void mpg_frame(uint32_t now)
     if (state)
         mpg_follow_level(now);
     mpg_progress(state ? player : 0, mine.pos, now);
-    if (state)
+    if (state) {
         mpg_events_frame(player, now);
+        mpg_friendly_fire(player, now);
+    }
     mpg_write_status(now, state != NULL);
     if (state && now - mpg.last_log >= 5000) {
         mpg.last_log = now;
