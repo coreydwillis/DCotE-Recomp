@@ -790,8 +790,10 @@ static void mp_host_read(MpNet *n, MpBuf *b, int kind, uint32_t seq, const struc
         p->set_have = mp_world_read(n, b, &n->world, p->set_have, slot);
         mp_world_ack(n, p->set_have, n->world.seq, from);
     } else if (kind == MSG_WORLD_ACK && slot > 0) {
+        /* The player's answer is what its copy has, also when that is less than before: a player that gave this host
+         * up and was let in again starts its copy again. Sending it more than it needs is harmless. */
         uint32_t have = mp_get32(b);
-        if (!b->bad && (int32_t)(have - n->peers[slot].world_acked) > 0 && (int32_t)(have - n->world.seq) <= 0)
+        if (!b->bad && (int32_t)(have - n->world.seq) <= 0)
             n->peers[slot].world_acked = have;
     }
 }
@@ -891,13 +893,21 @@ static void mp_join_read(MpNet *n, MpBuf *b, int kind, int sender, uint32_t seq,
         mp_world_ack(n, n->world.seq, 0, from);
     } else if (kind == MSG_WORLD_ACK && n->slot >= 0) {
         uint32_t have = mp_get32(b), table = mp_get32(b);
-        if (b->bad || (int32_t)(have - n->mine.seq) > 0)
+        if (b->bad)
             return;
+        if ((int32_t)(have - n->mine.seq) > 0) {
+            /* The host counts this player's changes further than this copy does: it kept this player while the player
+             * gave it up and joined again (mp_world_rejoin). The changes not yet held go on from the host's count. */
+            for (i = 0; i < n->mine.count; i++)
+                n->mine.e[i].seq = have + 1 + (uint32_t)i;
+            n->mine.seq = have + (uint32_t)n->mine.count;
+            n->mine_acked = have;
+            return;
+        }
         for (i = 0; i < n->mine.count; i++)
             if ((int32_t)(n->mine.e[i].seq - have) <= 0 && !n->mine.e[i].held_at)
                 n->mine.e[i].held_at = table ? table : 1;
-        if ((int32_t)(have - n->mine_acked) > 0)
-            n->mine_acked = have;
+        n->mine_acked = have;   /* less than before: the host has forgotten this player, and counts from 'have' again */
     }
 }
 
