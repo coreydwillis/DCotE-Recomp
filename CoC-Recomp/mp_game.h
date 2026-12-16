@@ -165,6 +165,7 @@ typedef struct {
     uint8_t gate_done[MPG_GATE_COUNT], gate_script_started[MPG_GATE_COUNT];
     uint8_t item_held[MPG_ITEM_COUNT], pickup_hidden[MPG_ITEM_COUNT];
     int catchup_down;
+    int catchup_next;           /* the slot that a catch-up tries first: the one after the player last caught up to */
     time_t started_at;
     uint32_t last_catchup_poll;
     int door_count;
@@ -921,10 +922,26 @@ static int mpg_move_player(MpVec target)
     return mpg.ops.teleport_player(mpg.ops.point);
 }
 
+/* The player to catch up to: from catchup_next on, in slot order, the first other player whose position is fresh and
+ * usable. So the first catch-up of a guest goes to the host, the host's goes to the first guest, and with more players
+ * each catch-up goes on to the next. -1 for nobody. */
+static int mpg_catchup_target(uint32_t now, MpVec *target)
+{
+    int k;
+    for (k = 0; k < MP_MAX_PLAYERS; k++) {
+        int slot = (mpg.catchup_next + k) % MP_MAX_PLAYERS;
+        if (slot != mpg.net.slot && mpg_follow_position(slot, now, 1, target)) {
+            mpg.catchup_next = (slot + 1) % MP_MAX_PLAYERS;
+            return slot;
+        }
+    }
+    return -1;
+}
+
 static void mpg_progress(uint32_t player, MpVec here, uint32_t now)
 {
     int pressed = mpg.ops.catchup_pressed && mpg.ops.catchup_pressed();
-    int request = pressed && !mpg.catchup_down && mpg.net.cfg.role == MP_JOIN && mpg.net.slot > 0;
+    int request = pressed && !mpg.catchup_down && mpg.net.slot >= 0;
     uint32_t death = player ? mpg.ops.rd32(player + MPG_CHAR_DEATH) : 0;
     MpVec target;
     size_t i;
@@ -957,9 +974,17 @@ static void mpg_progress(uint32_t player, MpVec here, uint32_t now)
         mpg_say("applied shared barrier %s%s", mpg_gates[i].key, behind ? " and brought the player through" : "");
         return;
     }
-    if (mpg.net.cfg.role == MP_JOIN && mpg.net.slot > 0 &&
-        mpg_follow_position(0, now, 1, &target) && (mpg_launcher_catchup(now) || request) && mpg_move_player(target)) {
-        mpg_say("the guest caught up to the host");
+    /* Catch up: any player, host or guest, can go to where another player is, past a door that closed behind them */
+    if (mpg_launcher_catchup(now))
+        request = 1;
+    if (request && mpg.net.slot >= 0) {
+        int to = mpg_catchup_target(now, &target);
+        if (to < 0)
+            mpg_say("catch-up: no other player is in the level and standing on the ground just now");
+        else if (mpg_move_player(target))
+            mpg_say("caught up to player %d (%s) at %.0f %.0f %.0f", to, mpg.net.peers[to].name, target.x, target.y, target.z);
+        else
+            mpg_say("catch-up to player %d: the game can't move the player just now", to);
     }
 }
 
