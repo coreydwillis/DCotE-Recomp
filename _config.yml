@@ -32,6 +32,9 @@ defaults:
     values:
       layout: default
 
+include:
+  - CONTRIBUTING.md
+
 exclude:
   - Recomp-Framework/
   - VERSION
