@@ -67,9 +67,16 @@
 #define MPG_NAV_MESHES 0x0078E124u    /* [0x78E108+0x1C]: the level's navigation meshes, data at +0 and count at +0xC.
                                          The AI (0x4A6FA0) reads [mesh+0x10] with no check, so a character whose mesh is
                                          -1 or gone (null) crashes the game at 0x4A6FD4 (#226) */
+#define MPG_ACTOR_POS 0x0Cu           /* actor's feet position (x,y,z), read by 0x597D10 to update body */
+#define MPG_ACTOR_PREV 0x1Cu
+#define MPG_ACTOR_DEST 0x28u
+#define MPG_ACTOR_RENDER 0x34u        /* actor's render feet position (x,y,z), read by 0x597520 -> 0x4797F0 */
 #define MPG_ACTOR_TURN_TO 0x40u       /* the actor's facing to turn to, in radians; the AI sets it to the way it walks */
 #define MPG_ACTOR_TURN 0x44u          /* the same, on its way: the game turns the facing towards these two */
 #define MPG_ACTOR_YAW 0x48u           /* the facing in radians: the direction is (sin, cos), as 0x590DD0 makes it */
+#define MPG_ACTOR_RENDER_YAW 0x4Cu    /* the facing read by 0x597520 -> 0x4797F0 */
+#define MPG_BODY_HEIGHT 90.0f         /* body + 0x14 is feet.z + 90.0f (0x597D10 / 0x597BC0) */
+#define MPG_OFFNAV_PROBE_MS 1500u     /* how often an off-mesh character tries to return to a navigation mesh */
 #define MPG_FACE_STEP 0.035f         /* about 2 degrees: a smaller change of where another player looks isn't a turn */
 #define MPG_FACE_SPEED 60.0f          /* slower than this, in units a second: the character turns where its player looks */
 #define MPG_JACK_TYPE 50              /* "Jack - Mirror Image" in 01_HOUSE's art: the host is shown as Jack */
@@ -233,6 +240,7 @@ static const struct { const char *name, *pickup; } mpg_story_items[] = {
     { "HOUSESTUDYKEY", "COPPER_STUDY_KEY" },
     { "HOUSELIBRARYKEY", "BRONZE_LIBRARY_KEY" },
     { "CULTISTS_MEETING_NOTES", NULL },
+    { "YITHIANCRYSTAL", "AUTOPSY_CRYSTAL" },
 };
 #define MPG_GATE_COUNT (sizeof mpg_gates / sizeof *mpg_gates)
 
@@ -260,6 +268,9 @@ static const struct { const char *level, *global, *script; int once, bring; cons
     { "01_HOUSE", "Crystal_Inserted", "01_HOUSE/ActionNodeScripts/Teleporter/UseCrystal.hfs", 1, 0, NULL },
     /* the machine's last button: the gate opens, its cutscene plays, and the next level loads */
     { "01_HOUSE", "Yithian_Cutscene_Skip", "01_HOUSE/ActionNodeScripts/Teleporter/ActivateGate.hfs", 1, 1, NULL },
+    /* Instruct_Player.hfs sets Instruct_Counter permanently to 1 when the officer briefing begins, even if
+     * Disable_Police1Action toggles back to 0 before the next poll */
+    { "01_HOUSE", "Instruct_Counter", NULL, 1, 0, "SP_TOP_STEPS_01" },
 };
 #define MPG_EVENT_COUNT (sizeof mpg_events / sizeof *mpg_events)
 #define MPG_EVENT_SETTLE_MS 3000u     /* after a switch's script was run here: this long before its value is compared */
@@ -292,6 +303,7 @@ typedef struct {
     int32_t gone_id;
     uint32_t gone_at;   /* 0: nothing to wait for */
     int32_t ff_id;      /* the character whose Health was raised (MPG_STANDIN_HEALTH), -1 for none (#204) */
+    int off_nav;        /* target has no AI navigation mesh (e.g. underground in 01 House): placed directly */
 } MpRemote;
 
 typedef struct {
@@ -353,6 +365,8 @@ typedef struct {
     uint32_t event_settle[MPG_EVENT_COUNT];     /* a switch: its script was run here, and its value is left until then */
     uint32_t last_events;
     uint32_t event_script_at;                   /* when this game last ran an event's script, 0 for not in this level */
+    int steps_barrier_open;                     /* 01 House: officer cleared SP_TOP_STEPS_01; keep Corner_Cultist_Run from re-blocking */
+    uint32_t steps_lift_at;                     /* non-zero: lift SP_TOP_STEPS_01 again once this time arrives */
     /* what this level's scripts last set each object to here, with the shared script functions (#230) */
     struct MpWc { char key[MP_KEY]; int32_t value; uint32_t changed_at; uint8_t changes, noisy; } wc[MPG_WC_MAX];
     int wc_count;
@@ -625,6 +639,7 @@ static void mpg_new_level(void)
         mpg.remote[i].remakes = 0;
         mpg.remote[i].gone_at = 0;
         mpg.remote[i].ff_id = -1;
+        mpg.remote[i].off_nav = 0;
     }
     mpg.hurt_ready = 0;
     mpg.added_count = 0;
@@ -641,6 +656,8 @@ static void mpg_new_level(void)
     memset(mpg.pickup_hidden, 0, sizeof mpg.pickup_hidden);
     memset(mpg.event_done, 0, sizeof mpg.event_done);
     mpg.event_script_at = 0;
+    mpg.steps_barrier_open = 0;
+    mpg.steps_lift_at = 0;
     mpg.wc_count = 0;
     mpg.wc_full = 0;
     mpg.ran_count = 0;
@@ -812,6 +829,10 @@ static int mpg_model_kind(const char *model, int *type, int *variant);
 static int mpg_mode(void);
 static int mpg_team_of(int slot);
 
+static int mpg_nav_ok(uint32_t c);
+static int mpg_actor_on_nav(uint32_t c);
+static void mpg_place_offnav(uint32_t c, MpVec target, float yaw);
+
 static void mpg_spawn(int slot, MpVec at, uint32_t now)
 {
     MpRemote *r = &mpg.remote[slot];
@@ -874,12 +895,18 @@ static void mpg_spawn(int slot, MpVec at, uint32_t now)
     mpg.ops.activate(r->id);
     c = mpg_find(r->id);
     r->tp_at = 0;
+    r->off_nav = 0;
     if (c && mpg.ops.rd32(c + MPG_CHAR_MOVER)) {
         MpVec from;
         int have_from = mpg_position(c, &from);
         mpg_point(at);
         mpg.ops.teleport(mpg.ops.rd32(c + MPG_CHAR_MOVER), mpg.ops.point);
-        if (have_from && mpg_distance(from, at) > MPG_FAR / 2) {   /* checked as any other teleport */
+        if (!mpg_actor_on_nav(c)) {
+            r->off_nav = 1;
+            r->tp_next = now + MPG_OFFNAV_PROBE_MS;
+            mpg_place_offnav(c, at, 0.0f);
+            mpg_say("player %d: spawned off navigation mesh, placing directly", slot);
+        } else if (have_from && mpg_distance(from, at) > MPG_FAR / 2) {   /* checked as any other teleport */
             r->tp_at = now ? now : 1;
             r->tp_from = from;
             r->tp_to = at;
@@ -935,6 +962,54 @@ static int mpg_nav_ok(uint32_t c)
     return data && mesh < mpg.ops.rd32(list + 0xC) && mpg.ops.rd32(data + 4u * mesh) != 0;
 }
 
+/* 1 when the actor is standing on a valid navigation mesh (actor[0] != 0 and its mesh exists), or when the runtime
+ * doesn't expose navigation meshes. 0 when MoveAI::SetPosition failed because the target has no navigation mesh. */
+static int mpg_actor_on_nav(uint32_t c)
+{
+    uint32_t actor = mpg.ops.rd32(c + MPG_CHAR_ACTOR);
+    if (!actor || !(actor = mpg.ops.rd32(actor)))
+        return 1;
+    if (!mpg.ops.rd32(MPG_NAV_MESHES))
+        return 1;
+    return (mpg.ops.rd32(actor) & 0xFFu) != 0 && mpg_nav_ok(c);
+}
+
+/* Places a stand-in character directly when its target has no AI navigation mesh (such as underground in 01 House
+ * after the stairs collapse). MoveAI::Update (0x4A7160) returns early while actor[0] == 0, while 0x597520 renders
+ * the skeleton from actor+0x34 / actor+0x4C and 0x597D10 updates body from actor+0x0C. */
+static void mpg_place_offnav(uint32_t c, MpVec target, float yaw)
+{
+    uint32_t actor = mpg.ops.rd32(c + MPG_CHAR_ACTOR), body = mpg.ops.rd32(c + MPG_CHAR_BODY);
+    float z = target.z - MPG_BODY_HEIGHT;
+    if (actor)
+        actor = mpg.ops.rd32(actor);
+    if (actor) {
+        mpg.ops.wrf(actor + MPG_ACTOR_POS, target.x);
+        mpg.ops.wrf(actor + MPG_ACTOR_POS + 4, target.y);
+        mpg.ops.wrf(actor + MPG_ACTOR_POS + 8, z);
+        mpg.ops.wrf(actor + MPG_ACTOR_PREV, target.x);
+        mpg.ops.wrf(actor + MPG_ACTOR_PREV + 4, target.y);
+        mpg.ops.wrf(actor + MPG_ACTOR_PREV + 8, z);
+        mpg.ops.wrf(actor + MPG_ACTOR_DEST, target.x);
+        mpg.ops.wrf(actor + MPG_ACTOR_DEST + 4, target.y);
+        mpg.ops.wrf(actor + MPG_ACTOR_DEST + 8, z);
+        mpg.ops.wrf(actor + MPG_ACTOR_RENDER, target.x);
+        mpg.ops.wrf(actor + MPG_ACTOR_RENDER + 4, target.y);
+        mpg.ops.wrf(actor + MPG_ACTOR_RENDER + 8, z);
+        if (isfinite(yaw)) {
+            mpg.ops.wrf(actor + MPG_ACTOR_TURN_TO, yaw);
+            mpg.ops.wrf(actor + MPG_ACTOR_TURN, yaw);
+            mpg.ops.wrf(actor + MPG_ACTOR_YAW, yaw);
+            mpg.ops.wrf(actor + MPG_ACTOR_RENDER_YAW, yaw);
+        }
+    }
+    if (body) {
+        mpg.ops.wrf(body + 0xC, target.x);
+        mpg.ops.wrf(body + 0x10, target.y);
+        mpg.ops.wrf(body + 0x14, target.z);
+    }
+}
+
 static void mpg_drive(int slot, const MpState *s, uint32_t now)
 {
     MpRemote *r = &mpg.remote[slot];
@@ -946,27 +1021,40 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
         /* it was removed: killed, or by a script */
         mpg_say("player %d: the character is gone, making a new one", slot);
         r->id = -1;
+        r->off_nav = 0;
         r->retry = now + 3000;
         return;
     }
-    if (!mpg_nav_ok(c)) {
-        /* the ground under it was taken away (01 House's stairs fall) or it was never on any: the game's AI would crash
-         * on it (#226), so it goes before the AI's next turn and is made again where its player is */
-        mpg_say("player %d: the character has no ground the game can find (navigation mesh %ld), making it again", slot,
-                (long)(int32_t)mpg.ops.rd32(mpg.ops.rd32(mpg.ops.rd32(c + MPG_CHAR_ACTOR)) + MPG_ACTOR_MESH));
-        mpg.ops.deactivate(r->id);
-        /* made again a moment ago and no ground again (its player stands where there is none): wait longer, since each
-         * new character takes a model of the level's 50 */
-        r->retry = now + (r->remade_at && now - r->remade_at < MPG_REMAKE_MS ? MPG_REMAKE_MS : MPG_GONE_WAIT_MS);
-        r->remakes++;
-        r->remade_at = now ? now : 1;
-        r->tp_undone = 0;
+    if (!r->off_nav && !mpg_actor_on_nav(c)) {
+        /* the ground under it was taken away (01 House's stairs fall) or it is in an area with no navigation mesh:
+         * switch to direct placement instead of deleting and remaking it every 10 seconds */
+        if (r->walking) {
+            mpg_point(here);
+            mpg.ops.move_to(mover, mpg.ops.point, 0);
+            r->walking = 0;
+        }
+        r->off_nav = 1;
         r->tp_at = 0;
-        r->walking = 0;
-        r->model_made = 0;
-        r->gone_id = r->id;
-        r->gone_at = now ? now : 1;
-        r->id = -1;
+        r->tp_undone = 0;
+        r->tp_next = now + MPG_OFFNAV_PROBE_MS;
+        mpg_say("player %d: off navigation mesh, placing directly", slot);
+    }
+    if (r->off_nav) {
+        if (mpg_placed(target) && !(s->flags & MP_DEAD)) {
+            if ((int32_t)(now - r->tp_next) >= 0) {
+                r->tp_next = now + MPG_OFFNAV_PROBE_MS;
+                mpg_point(target);
+                mpg.ops.teleport(mover, mpg.ops.point);
+                if (mpg_actor_on_nav(c)) {
+                    r->off_nav = 0;
+                    r->still = target;
+                    r->still_at = now;
+                    mpg_say("player %d: back on navigation mesh", slot);
+                    return;
+                }
+            }
+            mpg_place_offnav(c, target, s->yaw);
+        }
         return;
     }
     mpg_face(c, s);
@@ -1041,6 +1129,16 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
             return;   /* the last teleport isn't checked yet, or the game undid it a moment ago */
         mpg_point(target);
         mpg.ops.teleport(mover, mpg.ops.point);
+        if (!mpg_actor_on_nav(c)) {
+            r->off_nav = 1;
+            r->tp_at = 0;
+            r->tp_undone = 0;
+            r->tp_next = now + MPG_OFFNAV_PROBE_MS;
+            r->walking = 0;
+            mpg_place_offnav(c, target, s->yaw);
+            mpg_say("player %d: off navigation mesh after teleport, placing directly", slot);
+            return;
+        }
         r->tp_at = now ? now : 1;
         r->tp_from = here;
         r->tp_to = target;
@@ -1701,6 +1799,7 @@ static int mpg_global_mine(const char *name)
     static const char *const mine[] = {
         "speech", "sound", "snd", "handle", "phrase", "music", "sanity", "insan", "skip", "camera", "input",
         "instruction", "playing", "subtitle", "whisper", "debug", "hint", "volume", "fade", "breath",
+        "wheezing", "gargling", "sample",
     };
     char low[MP_KEY];
     size_t i;
@@ -1815,6 +1914,12 @@ static void mpg_world_command(uint32_t id, const char *script, const char *name,
         ((mpg_world_command_flags(id) & MPG_WC_GLOBAL) && mpg_global_mine(name)) ||
         !mpg_world_command_key(id, name, a, key, sizeof key))
         return;
+    /* In 01 House, Corner_Cultist_Run.hfs re-enables SP_TOP_STEPS_01 behind the first player after the officer
+     * cleared it, trapping slower players on the steps. Never share that re-block once the barrier has been opened. */
+    if (mpg.steps_barrier_open && id == 357 && !strcmp(mpg.level_now, "01_HOUSE") && !strcmp(name, "SP_TOP_STEPS_01") && a != 0) {
+        mpg.steps_lift_at = now + 100u;
+        return;
+    }
     value = mpg_world_command_value(id, shape, a, b);
     w = mpg_wc_find(key, 1);
     if (!w)
@@ -1916,6 +2021,18 @@ static void mpg_world_commands_frame(uint32_t now)
     }
 }
 
+static void mpg_lift_static(const char *name)
+{
+    int32_t off[2] = { 0, 0 };
+    if (mpg.ops.scene_object)
+        mpg.ops.scene_object(MPG_SCENE_STATIC, name);
+    if (mpg.ops.vm_call) {
+        mpg.wc_applying = 1;
+        mpg.ops.vm_call(357, name, 2, off);
+        mpg.wc_applying = 0;
+    }
+}
+
 /* A level's shared events (mpg_events, #200): what this game played goes to the others, and what another game played
  * is played here. player is 0 while the player can't be moved or a script run here (no player, a menu, the game
  * paused, dead): then only what happened here is shared. */
@@ -1930,6 +2047,11 @@ static void mpg_events_frame(uint32_t player, uint32_t now)
     mpg.last_events = now;
     ready = player && !mpg.ops.rd32(MPG_MENU_SHOWN) && !(mpg.ops.rd32(MPG_INPUT_PAUSED) & 0xff) &&
             !(death && (mpg.ops.rd32(death) & 0xff));
+    if (ready && mpg.steps_barrier_open && mpg.steps_lift_at && (int32_t)(now - mpg.steps_lift_at) >= 0 &&
+        !strcmp(mpg.level_now, "01_HOUSE")) {
+        mpg_lift_static("SP_TOP_STEPS_01");
+        mpg.steps_lift_at = 0;
+    }
     for (i = 0; i < MPG_EVENT_COUNT; i++) {
         char key[MP_KEY];
         int32_t here = 0, world = 0;
@@ -1945,6 +2067,10 @@ static void mpg_events_frame(uint32_t player, uint32_t now)
                 continue;
             if (here) {
                 mpg.event_done[i] = 1;
+                if (mpg_events[i].lift && !strcmp(mpg_events[i].lift, "SP_TOP_STEPS_01"))
+                    mpg.steps_barrier_open = 1;
+                if (!strcmp(mpg_events[i].global, "Gun_Battle_Started") && mpg.steps_barrier_open)
+                    mpg.steps_lift_at = now + 500u;
                 if (!known && mpg.net.slot >= 0) {
                     mp_world_set(&mpg.net, MP_W_INT, key, mpg.net.slot + 1);
                     mpg_say("event %s happened here: shared", key);
@@ -1962,8 +2088,13 @@ static void mpg_events_frame(uint32_t player, uint32_t now)
                     waiting = 1;   /* the script before it may not have put the barrier up yet */
                     continue;
                 }
-                if (mpg.ops.scene_object)
-                    mpg.ops.scene_object(MPG_SCENE_STATIC, mpg_events[i].lift);
+                if (!strcmp(mpg_events[i].lift, "SP_TOP_STEPS_01")) {
+                    if (!mpg.steps_barrier_open)
+                        mpg_lift_static(mpg_events[i].lift);
+                    mpg.steps_barrier_open = 1;
+                } else {
+                    mpg_lift_static(mpg_events[i].lift);
+                }
                 mpg.event_done[i] = 1;
                 mpg_say("event %s happened in player %d's game: lifted %s here", key, world - 1, mpg_events[i].lift);
                 return;
@@ -1979,6 +2110,8 @@ static void mpg_events_frame(uint32_t player, uint32_t now)
             }
             mpg.event_done[i] = 1;
             mpg.event_script_at = now ? now : 1;
+            if (!strcmp(mpg_events[i].global, "Gun_Battle_Started") && mpg.steps_barrier_open)
+                mpg.steps_lift_at = now + 500u;
             mpg_say("event %s happened in player %d's game: played here", key, world - 1);
             return;   /* one script a turn: the next waits for the game to take this one up */
         }
