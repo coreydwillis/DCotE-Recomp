@@ -172,7 +172,58 @@ typedef struct {
     void (*hurt_player)(float part);   /* this game's player takes a hit of this part of full health, as PlayerApplyDamage
                                           gives it (0x580C90 on the wound manager 0x580730), a bullet in the torso.
                                           NULL op: other players' shots don't hurt this player */
+    int (*vm_call)(uint32_t id, const char *name, int count, const int32_t *numbers);
+                                       /* calls the game's script function of this number (the dispatcher 0x608BC0)
+                                          as a level script would, with the name and then the numbers as its
+                                          arguments: 1 if it was called. NULL op: what level scripts set to objects
+                                          isn't shared (#230) */
 } MpGameOps;
+
+/* The game's script functions that set an object of the level to a state its last call decides (#230), shared in
+ * every player's game: a level script in one game lifts a barrier or turns off a trigger, and the others see it too.
+ * The numbers are the game's own (the dispatcher 0x608BC0 and its handlers' names), not the script compiler's.
+ * Left out: doors' open, closed and locked (shared already: mpg_doors), the player's sanity (Sm*), and the ones that
+ * act on the whole level (EnableTriggers, EnablePhysics) or once (ForceDoorOpen, SetDoorNextBreakStage).
+ * MPG_WC_NAME_NUMBER: (name, number). MPG_WC_NAME_TWO: (name, number, number).
+ * The last rows are the scripts' world globals (#232): what one game's scripts decided ("Cultist1_Dead") the others'
+ * scripts read too. MPG_WC_GLOBAL: a global, kept to this game when its name is a player's own (mpg_global_mine).
+ * MPG_WC_ENTRY: (array, index, number), shared per entry. MPG_WC_EVERY_LEVEL: kept across levels (persistent). */
+enum { MPG_WC_NAME_NUMBER = 1, MPG_WC_NAME_TWO = 2 };
+enum { MPG_WC_GLOBAL = 1, MPG_WC_ENTRY = 2, MPG_WC_EVERY_LEVEL = 4 };
+static const struct { uint16_t id; uint8_t shape; const char *name; uint8_t flags; } mpg_world_commands[] = {
+    { 240, MPG_WC_NAME_NUMBER, "SetDoorAutoClose", 0 },        { 315, MPG_WC_NAME_NUMBER, "RigidBodyShow", 0 },
+    { 316, MPG_WC_NAME_NUMBER, "SetDoorBreakStage", 0 },       { 317, MPG_WC_NAME_NUMBER, "SetDoorBoltLock", 0 },
+    { 318, MPG_WC_NAME_NUMBER, "SetDoorBoltEnable", 0 },       { 319, MPG_WC_NAME_NUMBER, "SetLadderEnable", 0 },
+    { 324, MPG_WC_NAME_NUMBER, "CullGeometry", 0 },            { 334, MPG_WC_NAME_NUMBER, "EnablePlanarTrigger", 0 },
+    { 335, MPG_WC_NAME_NUMBER, "EnableCylinderTrigger", 0 },   { 339, MPG_WC_NAME_NUMBER, "LockRigidBody", 0 },
+    { 349, MPG_WC_NAME_NUMBER, "EnableVisibilityTrigger", 0 }, { 356, MPG_WC_NAME_NUMBER, "SetStaticPhysicsVisible", 0 },
+    { 357, MPG_WC_NAME_TWO, "SetStaticPhysicsCollidable", 0 }, { 373, MPG_WC_NAME_NUMBER, "DobPickUpEnable", 0 },
+    { 392, MPG_WC_NAME_NUMBER, "DOBParticleSystemEnable", 0 }, { 395, MPG_WC_NAME_NUMBER, "DOBCoronaEnable", 0 },
+    { 404, MPG_WC_NAME_NUMBER, "AnimatedPhysicsEnableCollision", 0 }, { 425, MPG_WC_NAME_NUMBER, "AnimatedUVEnable", 0 },
+    { 450, MPG_WC_NAME_NUMBER, "SceneryMorphEnable", 0 },      { 470, MPG_WC_NAME_NUMBER, "SetDoorReachTargetsEnabled", 0 },
+    { 474, MPG_WC_NAME_NUMBER, "RainEnable", 0 },              { 478, MPG_WC_NAME_NUMBER, "EnableActionNode", 0 },
+    { 488, MPG_WC_NAME_NUMBER, "LitterEnable", 0 },            { 494, MPG_WC_NAME_NUMBER, "AnimatedPhysicsEnableScript", 0 },
+    { 497, MPG_WC_NAME_NUMBER, "SetLightOn", 0 },              { 500, MPG_WC_NAME_NUMBER, "EnableAnimatedReachTarget", 0 },
+    { 501, MPG_WC_NAME_NUMBER, "EnableAnimatedReachTargetMulti", 0 }, { 508, MPG_WC_NAME_NUMBER, "EnableShootTrigger", 0 },
+    { 548, MPG_WC_NAME_NUMBER, "TaggedGeomCull", 0 },          { 603, MPG_WC_NAME_NUMBER, "PsSetActive", 0 },
+    { 617, MPG_WC_NAME_NUMBER, "SetStarfishActive", 0 },       { 619, MPG_WC_NAME_NUMBER, "EnableLaserBeam", 0 },
+    { 621, MPG_WC_NAME_NUMBER, "EnableSafeDOB", 0 },           { 626, MPG_WC_NAME_NUMBER, "EnableBonusPickup", 0 },
+    { 636, MPG_WC_NAME_NUMBER, "SetWaterPatchEnabled", 0 },    { 686, MPG_WC_NAME_NUMBER, "EnableLightCone", 0 },
+    { 688, MPG_WC_NAME_NUMBER, "EnableElderSign", 0 },         { 693, MPG_WC_NAME_NUMBER, "SetShadowCastingNode", 0 },
+    { 702, MPG_WC_NAME_NUMBER, "EnableActionNodePlayerAction", 0 }, { 711, MPG_WC_NAME_NUMBER, "EnableMovingObjectForce", 0 },
+    { 713, MPG_WC_NAME_NUMBER, "PsSetVisibility", 0 },         { 720, MPG_WC_NAME_NUMBER, "SetDoorPhysicsEnabled", 0 },
+    { 733, MPG_WC_NAME_NUMBER, "EnableClingTarget", 0 },
+    { 210, MPG_WC_NAME_NUMBER, "SetGlobalInt", MPG_WC_GLOBAL },
+    { 414, MPG_WC_NAME_TWO, "SetGlobalIntArrayEntry", MPG_WC_GLOBAL | MPG_WC_ENTRY },
+    { 660, MPG_WC_NAME_NUMBER, "SetGlobalIntPersistent", MPG_WC_GLOBAL | MPG_WC_EVERY_LEVEL },
+};
+#define MPG_WC_COUNT (sizeof mpg_world_commands / sizeof *mpg_world_commands)
+#define MPG_WC_MAX 768                /* objects and globals a level's scripts set in one game, kept to compare */
+#define MPG_WC_SETUP_MS 8000u         /* in a level this long before what its scripts set is shared: its own start */
+#define MPG_WC_NOISY 6                /* an object set to a new state more often than this ... */
+#define MPG_WC_NOISY_MS 10000u        /* ... in this long is a level's own flicker: kept to this game */
+#define MPG_WC_APPLY 16               /* objects set from the world in one turn, at most */
+#define MPG_RAN_MAX 16                /* the scripts this code started in a level, kept: what they set isn't shared */
 
 static const struct { const char *key, *script; } mpg_gates[] = {
     { "01_HOUSE/HOUSE_BACKDOOR_01", "01_HOUSE/MultipleLaunch/SlamShoot.hfs" },
@@ -302,6 +353,15 @@ typedef struct {
     uint32_t event_settle[MPG_EVENT_COUNT];     /* a switch: its script was run here, and its value is left until then */
     uint32_t last_events;
     uint32_t event_script_at;                   /* when this game last ran an event's script, 0 for not in this level */
+    /* what this level's scripts last set each object to here, with the shared script functions (#230) */
+    struct MpWc { char key[MP_KEY]; int32_t value; uint32_t changed_at; uint8_t changes, noisy; } wc[MPG_WC_MAX];
+    int wc_count;
+    int wc_full;                /* the table was full: said once a level */
+    int wc_applying;            /* this code calls a script function: the call is the world's, not the level's */
+    uint32_t last_wc;
+    char ran[MPG_RAN_MAX][128]; /* the scripts this code started in this level (event scripts, gates), as the game names
+                                   them: lower case, back slashes */
+    int ran_count;
     int hurt_ready;                             /* the hits on this player were counted when this level began ... */
     int32_t hurt_taken[MP_MAX_PLAYERS];         /* ... and, from each other player, how many of them it has taken */
     int catchup_down;
@@ -319,6 +379,7 @@ typedef struct {
 } MpSession;
 
 static MpSession mpg;
+static int mpg_run_script(const char *path);
 
 /* Engine/multiplayer.log (DCotE Recomp: in the game's folder): every start with a session writes a new one, whether
  * or not the game's own log is on, so a player can send it. */
@@ -545,6 +606,9 @@ static void mpg_new_level(void)
     memset(mpg.pickup_hidden, 0, sizeof mpg.pickup_hidden);
     memset(mpg.event_done, 0, sizeof mpg.event_done);
     mpg.event_script_at = 0;
+    mpg.wc_count = 0;
+    mpg.wc_full = 0;
+    mpg.ran_count = 0;
     memset(mpg.event_settle, 0, sizeof mpg.event_settle);
     memset(mpg.event_read, 0, sizeof mpg.event_read);
     mpg.objects_seen = 0;
@@ -1503,7 +1567,7 @@ static void mpg_progress(uint32_t player, MpVec here, uint32_t now)
             continue;
         behind = i == 1 ? here.z > -400.0f : mpg_distance(here, target) > 1.0f;
         if (!mpg.gate_script_started[i]) {
-            if (!mpg.ops.run_script(mpg_gates[i].script))
+            if (!mpg_run_script(mpg_gates[i].script))
                 continue;
             mpg.gate_script_started[i] = 1;
             if (i == 1)
@@ -1526,6 +1590,256 @@ static void mpg_progress(uint32_t player, MpVec here, uint32_t now)
             mpg_say("caught up to player %d (%s) at %.0f %.0f %.0f", to, mpg.net.peers[to].name, target.x, target.y, target.z);
         else
             mpg_say("catch-up to player %d: the game can't move the player just now", to);
+    }
+}
+
+/* ---- what level scripts set to objects (#230) ------------------------------------------------------------------
+ * A level script in one game lifts a barrier, turns off a trigger or culls a shape with one of the game's script
+ * functions (mpg_world_commands); the Windows hook and DCotE Recomp catch each call at the dispatcher (0x608BC0) and
+ * tell mpg_world_command. Once the level's own start is over (MPG_WC_SETUP_MS), a change is shared as
+ * "<level>/<function>/<object>" (MP_W_CMD), and every other game whose object isn't so calls the same function
+ * (ops.vm_call). Not shared: what this code set (wc_applying), what the scripts this code started set (an event's
+ * script played here: the game that played it first shared it), a change made while this game hadn't caught up with
+ * the world's value yet, and an object a level keeps turning over (MPG_WC_NOISY: a flicker). */
+
+/* the shape of a shared script function's arguments, 0 for one that isn't shared */
+static int mpg_world_command_shape(uint32_t id)
+{
+    size_t i;
+    for (i = 0; i < MPG_WC_COUNT; i++)
+        if (mpg_world_commands[i].id == id)
+            return mpg_world_commands[i].shape;
+    return 0;
+}
+
+static int mpg_world_command_flags(uint32_t id)
+{
+    size_t i;
+    for (i = 0; i < MPG_WC_COUNT; i++)
+        if (mpg_world_commands[i].id == id)
+            return mpg_world_commands[i].flags;
+    return 0;
+}
+
+/* A global that belongs to the player whose game set it, not to the world: what is being said or played there, its
+ * sound handles, the skip and camera state, sanity, hints (the names the project's script survey marks). */
+static int mpg_global_mine(const char *name)
+{
+    static const char *const mine[] = {
+        "speech", "sound", "snd", "handle", "phrase", "music", "sanity", "insan", "skip", "camera", "input",
+        "instruction", "playing", "subtitle", "whisper", "debug", "hint", "volume", "fade", "breath",
+    };
+    char low[MP_KEY];
+    size_t i;
+    for (i = 0; i + 1 < sizeof low && name[i]; i++)
+        low[i] = (char)mpg_lower((unsigned char)name[i]);
+    low[i] = 0;
+    for (i = 0; i < sizeof mine / sizeof *mine; i++)
+        if (strstr(low, mine[i]))
+            return 1;
+    return 0;
+}
+
+static const char *mpg_world_command_name(uint32_t id)
+{
+    size_t i;
+    for (i = 0; i < MPG_WC_COUNT; i++)
+        if (mpg_world_commands[i].id == id)
+            return mpg_world_commands[i].name;
+    return "?";
+}
+
+/* a script name as the game keeps it: lower case, back slashes */
+static void mpg_script_name(const char *from, char *out, size_t size)
+{
+    size_t i;
+    for (i = 0; i + 1 < size && from[i]; i++)
+        out[i] = from[i] == '/' ? '\\' : (char)mpg_lower((unsigned char)from[i]);
+    out[i] = 0;
+}
+
+/* starts a level script, and keeps its name: what it sets is this code's, not the level's own */
+static int mpg_run_script(const char *path)
+{
+    char name[128];
+    int i;
+    mpg_script_name(path, name, sizeof name);
+    for (i = 0; i < mpg.ran_count && strcmp(mpg.ran[i], name); i++)
+        ;
+    if (i == mpg.ran_count && mpg.ran_count < MPG_RAN_MAX)
+        snprintf(mpg.ran[mpg.ran_count++], sizeof mpg.ran[0], "%s", name);
+    return mpg.ops.run_script(path);
+}
+
+/* the script that made a call is one this code started: its name ends with one of theirs */
+static int mpg_script_ran_here(const char *script)
+{
+    char name[300];
+    size_t len, k;
+    int i;
+    if (!script || !script[0])
+        return 0;
+    mpg_script_name(script, name, sizeof name);
+    len = strlen(name);
+    for (i = 0; i < mpg.ran_count; i++) {
+        k = strlen(mpg.ran[i]);
+        if (k && k <= len && !strcmp(name + len - k, mpg.ran[i]) && (k == len || name[len - k - 1] == '\\'))
+            return 1;
+    }
+    return 0;
+}
+
+/* "<level>/<function>/<object>"; a persistent global's level is "*", an array entry's object "<array>[<index>]" */
+static int mpg_world_command_key(uint32_t id, const char *name, int32_t index, char *key, size_t size)
+{
+    int got, flags = mpg_world_command_flags(id);
+    if (!mpg.level_now[0] || !name || !name[0])
+        return 0;
+    if (flags & MPG_WC_ENTRY)
+        got = snprintf(key, size, "%s/%u/%s[%ld]", flags & MPG_WC_EVERY_LEVEL ? "*" : mpg.level_now, (unsigned)id,
+                       name, (long)index);
+    else
+        got = snprintf(key, size, "%s/%u/%s", flags & MPG_WC_EVERY_LEVEL ? "*" : mpg.level_now, (unsigned)id, name);
+    return got > 0 && (size_t)got < size;
+}
+
+static struct MpWc *mpg_wc_find(const char *key, int add)
+{
+    int i;
+    for (i = 0; i < mpg.wc_count; i++)
+        if (!strcmp(mpg.wc[i].key, key))
+            return &mpg.wc[i];
+    if (!add)
+        return NULL;
+    if (mpg.wc_count >= MPG_WC_MAX) {
+        if (!mpg.wc_full)
+            mpg_say("this level's scripts set more than %d objects: %s isn't compared with the world", MPG_WC_MAX, key);
+        mpg.wc_full = 1;
+        return NULL;
+    }
+    memset(&mpg.wc[mpg.wc_count], 0, sizeof mpg.wc[0]);
+    snprintf(mpg.wc[mpg.wc_count].key, MP_KEY, "%s", key);
+    return &mpg.wc[mpg.wc_count++];
+}
+
+static int32_t mpg_world_command_value(uint32_t id, int shape, int32_t a, int32_t b)
+{
+    if (mpg_world_command_flags(id) & MPG_WC_ENTRY)
+        return b;
+    return shape == MPG_WC_NAME_TWO ? (int32_t)(((uint32_t)a & 0xFFFFu) | ((uint32_t)b << 16)) : a;
+}
+
+/* A level script called a shared script function (the Windows hook and DCotE Recomp, at the dispatcher): id is the
+ * function's number, script the calling script's name (may be NULL), name the object, a and b its numbers (b only for
+ * MPG_WC_NAME_TWO). The hook calls this before the function runs. */
+static void mpg_world_command(uint32_t id, const char *script, const char *name, int32_t a, int32_t b, uint32_t now)
+{
+    char key[MP_KEY];
+    struct MpWc *w;
+    int shape = mpg_world_command_shape(id), known, had, share;
+    int32_t value, world = 0, before;
+    if (!mpg.on || !shape || mpg.wc_applying || !name ||
+        ((mpg_world_command_flags(id) & MPG_WC_GLOBAL) && mpg_global_mine(name)) ||
+        !mpg_world_command_key(id, name, a, key, sizeof key))
+        return;
+    value = mpg_world_command_value(id, shape, a, b);
+    w = mpg_wc_find(key, 1);
+    if (!w)
+        return;
+    had = w->changed_at != 0;
+    before = w->value;
+    if (had && before == value)
+        return;
+    w->value = value;
+    if (had && now - w->changed_at < MPG_WC_NOISY_MS) {
+        if (w->changes < 255)
+            w->changes++;
+        if (w->changes > MPG_WC_NOISY && !w->noisy) {
+            w->noisy = 1;
+            mpg_say("%s keeps changing in this game: kept to this game", key);
+        }
+    } else
+        w->changes = 1;
+    w->changed_at = now ? now : 1;
+    if (w->noisy || !mpg.level_since || now - mpg.level_since < MPG_WC_SETUP_MS || mpg.unloading || mpg.net.slot < 0 ||
+        mpg_script_ran_here(script))
+        return;
+    known = mp_world_value(&mpg.net, MP_W_CMD, key, &world);
+    /* a change from what the world has: this game had caught up with it, or the world doesn't have the object */
+    share = !known || (had && before == world);
+    if (!share || (known && world == value))
+        return;
+    mp_world_set(&mpg.net, MP_W_CMD, key, value);
+    mpg_say("%s(%s) set to %ld here: shared", mpg_world_command_name(id), name, (long)value);
+}
+
+/* the objects another game's scripts set that aren't so here: set the same way here */
+static void mpg_world_commands_frame(uint32_t now)
+{
+    char level[MPG_LEVEL + 1], array[MP_KEY];
+    size_t len;
+    int i, applied = 0;
+    if (!mpg.ops.vm_call || !mpg.level_now[0] || !mpg.level_since || now - mpg.level_since < MPG_WC_SETUP_MS ||
+        mpg.unloading || now - mpg.last_wc < MPG_WORLD_MS)
+        return;
+    mpg.last_wc = now;
+    len = (size_t)snprintf(level, sizeof level, "%s/", mpg.level_now);
+    for (i = 0; i < mpg.net.world.count && applied < MPG_WC_APPLY; i++) {
+        const MpWorldEntry *e = &mpg.net.world.e[i];
+        struct MpWc *w;
+        char *end, *open;
+        const char *name;
+        unsigned long id;
+        size_t skip;
+        int shape, flags;
+        int32_t value = e->value, numbers[2];
+        if (e->type != MP_W_CMD)
+            continue;
+        if (!strncmp(e->key, level, len))
+            skip = len;
+        else if (!strncmp(e->key, "*/", 2))
+            skip = 2;   /* a persistent global: every level */
+        else
+            continue;
+        mp_world_value(&mpg.net, MP_W_CMD, e->key, &value);   /* this game's own change, if the host has it yet */
+        id = strtoul(e->key + skip, &end, 10);
+        if (end == e->key + skip || *end != '/' || !end[1] || !(shape = mpg_world_command_shape((uint32_t)id)))
+            continue;
+        flags = mpg_world_command_flags((uint32_t)id);
+        if (((flags & MPG_WC_EVERY_LEVEL) != 0) != (skip == 2))
+            continue;
+        name = end + 1;
+        if ((flags & MPG_WC_GLOBAL) && mpg_global_mine(name))
+            continue;
+        w = mpg_wc_find(e->key, 1);
+        if (!w || w->noisy || (w->changed_at && w->value == value))
+            continue;
+        if (flags & MPG_WC_ENTRY) {
+            /* "<array>[<index>]": the array's name and the index go to the function */
+            snprintf(array, sizeof array, "%s", name);
+            open = strrchr(array, '[');
+            if (!open || open == array)
+                continue;
+            *open = 0;
+            numbers[0] = (int32_t)strtol(open + 1, NULL, 10);
+            numbers[1] = value;
+            name = array;
+        } else {
+            numbers[0] = shape == MPG_WC_NAME_TWO ? (int32_t)(int16_t)(value & 0xFFFF) : value;
+            numbers[1] = (int32_t)value >> 16;
+        }
+        mpg.wc_applying = 1;
+        if (mpg.ops.vm_call((uint32_t)id, name, shape == MPG_WC_NAME_TWO ? 2 : 1, numbers)) {
+            w->value = value;
+            w->changed_at = now ? now : 1;
+            mpg_say("%s(%s) is %ld in another game: set here", mpg_world_command_name((uint32_t)id), name, (long)value);
+        } else {
+            w->noisy = 1;   /* not callable here: not tried again in this level */
+            mpg_say("%s(%s) is %ld in another game, and couldn't be set here", mpg_world_command_name((uint32_t)id),
+                    name, (long)value);
+        }
+        mpg.wc_applying = 0;
+        applied++;
     }
 }
 
@@ -1586,7 +1900,7 @@ static void mpg_events_frame(uint32_t player, uint32_t now)
                 if (mpg_follow_position(world - 1, now, 1, &target) && mpg_move_player(target))
                     mpg_say("brought the player to player %d for %s", world - 1, key);
             }
-            if (!mpg.ops.run_script(mpg_events[i].script)) {
+            if (!mpg_run_script(mpg_events[i].script)) {
                 waiting = 1;
                 continue;
             }
@@ -1618,7 +1932,7 @@ static void mpg_events_frame(uint32_t player, uint32_t now)
             waiting = 1;
             continue;
         }
-        if (!mpg.ops.run_script(mpg_events[i].script)) {
+        if (!mpg_run_script(mpg_events[i].script)) {
             waiting = 1;
             continue;
         }
@@ -1935,7 +2249,7 @@ static void mpg_follow_level(uint32_t now)
         return;
     }
     if (strcmp(next, mpg.follow_level)) {
-        snprintf(mpg.follow_level, sizeof mpg.follow_level, "%s", next);
+        snprintf(mpg.follow_level, sizeof mpg.follow_level, "%.*s", MPG_LEVEL - 1, next);
         mpg.follow_seen = now ? now : 1;
         mpg_say("another player went on to %s: this game goes there too in %u seconds, unless it gets there first",
                 next, MPG_FOLLOW_MS / 1000u);
@@ -2131,6 +2445,7 @@ static void mpg_frame(uint32_t now)
     mpg_progress(state ? player : 0, mine.pos, now);
     if (state) {
         mpg_events_frame(player, now);
+        mpg_world_commands_frame(now);
         mpg_friendly_fire(player, now);
         mpg_coop_enemies(now);
     }

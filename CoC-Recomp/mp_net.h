@@ -71,8 +71,8 @@ typedef struct { float x, y, z; } MpVec;
  * answered for, again until it answers, so a lost datagram is sent again and a player who joins late gets the lot.
  * A player's own changes go to the host the same way (MSG_WORLD_SET), and the host's answer gives the number that
  * holds them, so the change counts as this player's until its copy of the table has it. */
-#define MP_KEY 48                 /* the longest key, with its end */
-#define MP_WORLD_MAX 1024
+#define MP_KEY 96                 /* the longest key, with its end: a level script's object names run to 60 (#230) */
+#define MP_WORLD_MAX 2048
 #define MP_WORLD_BATCH 8          /* facts in a datagram */
 #define MP_WORLD_RESEND_MS 200u
 enum { MP_W_DEAD = 1, MP_W_DOOR = 2, MP_W_INT = 3, MP_W_FLOAT = 4,
@@ -80,8 +80,11 @@ enum { MP_W_DEAD = 1, MP_W_DOOR = 2, MP_W_INT = 3, MP_W_FLOAT = 4,
        MP_W_TAKEN = 9 /* a pickup someone took: gone in every game (protocol 7) */,
        MP_W_LEVEL = 10 /* a level a player went on to, its value that player's slot + 1: the others follow (protocol 8) */,
        MP_W_HURT = 11 /* "<level>/<hurt slot>/<shooter slot>": how much the shooter's hits on that player's character have
-                         taken in this level, in thousandths of the player's health, added up (protocol 9) */ };
-#define MP_W_LAST MP_W_HURT
+                         taken in this level, in thousandths of the player's health, added up (protocol 9) */,
+       MP_W_CMD = 12 /* "<level>/<function>/<object>": what a level script last set an object to with one of the game's
+                        script functions (#230), such as a barrier, a trigger or a ladder; its value the function's
+                        number arguments (protocol 10) */ };
+#define MP_W_LAST MP_W_CMD
 
 typedef struct {
     uint8_t type;
@@ -195,8 +198,10 @@ static void mp_putf(MpBuf *b, float f) { uint32_t v; memcpy(&v, &f, 4); mp_put32
 static void mp_putvec(MpBuf *b, MpVec v) { mp_putf(b, v.x); mp_putf(b, v.y); mp_putf(b, v.z); }
 static void mp_putname(MpBuf *b, const char *s, size_t k)
 {
-    char t[64] = { 0 };
+    char t[128] = { 0 };   /* the longest name sent: MP_KEY */
     size_t i;
+    if (k > sizeof t)
+        k = sizeof t;
     for (i = 0; i + 1 < k && s[i]; i++)
         t[i] = s[i];
     mp_put(b, t, k);
@@ -936,7 +941,7 @@ static void mp_join_read(MpNet *n, MpBuf *b, int kind, int sender, uint32_t seq,
  * none, such as in a menu), and forgets players that went silent. Call it once a frame. */
 static void mp_update(MpNet *n, const MpState *state, uint32_t now)
 {
-    uint8_t d[512];
+    uint8_t d[1200];   /* the longest datagram is a world batch, 865 bytes */
     int i;
     if (n->fd == MP_NO_SOCKET)
         return;
