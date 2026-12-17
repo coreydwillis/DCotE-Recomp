@@ -291,6 +291,32 @@ void I_coc_threat(CPU *c) {
     if (handled) c->esp += 8;
 }
 
+// 0x4A6FA0: MoveAI::GetCurrentZones (thiscall, 0 args, returns 64-bit zone bitmask in eax:edx).
+// When an actor stands off the navigation mesh (mesh == -1, gone, or poly out of range), the game only asserts
+// and crashes at 0x4A6FD4 ([esi+0x10]) or 0x4A7007 ([esi]). Return 0 cleanly so off-mesh characters never crash.
+void I_coc_actor_zones(CPU *c) {
+    handled = 0;
+    uint32_t actor = c->ecx;
+    if (actor) {
+        uint32_t mesh = rd32(actor + 4u);
+        uint32_t poly = rd32(actor + 8u);
+        uint32_t list = rd32(0x0078E124u);
+        if (list && mesh != 0xFFFFFFFFu) {
+            uint32_t data = rd32(list);
+            uint32_t count = rd32(list + 0xCu);
+            if (data && mesh < count) {
+                uint32_t nav = rd32(data + 4u * mesh);
+                if (nav && poly < rd32(nav + 0x10u) && rd32(nav + 0x14u))
+                    return;
+            }
+        }
+    }
+    c->eax = 0;
+    c->edx = 0;
+    c->esp += 4;
+    handled = 1;
+}
+
 // ---- the save notice ----
 // 0x41F5D0: the notices of saving and loading go below the slots that they would cover (as in CoCFix)
 void I_coc_save_notice(CPU *c) {
