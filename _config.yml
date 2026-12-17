@@ -1,0 +1,62 @@
+title: DCoTE Recomp
+description: "Native macOS and Linux static recompilation of Call of Cthulhu: Dark Corners of the Earth for the Dark Corners of the Earth Launcher."
+url: "https://coreydwillis.github.io"
+baseurl: "/DCotE-Recomp"
+repo_url: "https://github.com/coreydwillis/DCotE-Recomp"
+launcher_site: "https://coreydwillis.github.io/DCotE-Launcher/"
+mods_site: "https://coreydwillis.github.io/DCoTE-mods/"
+hub_site: "https://coreydwillis.github.io/my-linux-configs/"
+
+markdown: kramdown
+kramdown:
+  input: GFM
+  syntax_highlighter: rouge
+
+plugins:
+  - jekyll-relative-links
+  - jekyll-titles-from-headings
+  - jekyll-seo-tag
+
+relative_links:
+  enabled: true
+  collections: true
+
+titles_from_headings:
+  enabled: true
+  strip_title: false
+  collections: true
+
+defaults:
+  - scope:
+      path: ""
+    values:
+      layout: default
+
+exclude:
+  - Recomp-Framework/
+  - VERSION
+  - .github/
+  - .gitignore
+  - CoC-Recomp/Makefile
+  - CoC-Recomp/patches.txt
+  - CoC-Recomp/bodies.c
+  - CoC-Recomp/enhance.c
+  - CoC-Recomp/enhance.h
+  - CoC-Recomp/fixes.c
+  - CoC-Recomp/fixes.h
+  - CoC-Recomp/game.c
+  - CoC-Recomp/gamedata.c
+  - CoC-Recomp/glow.c
+  - CoC-Recomp/lighting.c
+  - CoC-Recomp/lighting_shaders.h
+  - CoC-Recomp/look.h
+  - CoC-Recomp/mp_game.h
+  - CoC-Recomp/mp_net.h
+  - CoC-Recomp/multiplayer.c
+  - CoC-Recomp/multiplayer.h
+  - CoC-Recomp/pad.c
+  - CoC-Recomp/settings.c
+  - CoC-Recomp/xmltext.h
+  - CoC-Recomp/MTSR/src/
+  - CoC-Recomp/MTSR/include/
+  - CoC-Recomp/MTSR/shaders/
