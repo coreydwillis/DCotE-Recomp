@@ -38,9 +38,9 @@ typedef int mp_socket;
 #define MP_NO_SOCKET (-1)
 #endif
 
-#define MP_VERSION 10
+#define MP_VERSION 11
 #define MP_PORT 39741
-#define MP_MAX_PLAYERS 4
+#define MP_MAX_PLAYERS 8
 #define MP_NAME 24
 #define MP_LEVEL 24
 #define MP_TIMEOUT_MS 5000u
@@ -58,8 +58,60 @@ enum { MP_HOST = 1, MP_JOIN = 2 };
  * the host answers PONG with its player count and level, and is not joined by it. */
 enum { MSG_JOIN = 1, MSG_WELCOME = 2, MSG_REFUSE = 3, MSG_STATE = 4, MSG_ROSTER = 5, MSG_LEAVE = 6, MSG_PING = 7, MSG_PONG = 8,
        MSG_WORLD = 9, MSG_WORLD_SET = 10, MSG_WORLD_ACK = 11 };
-enum { REFUSE_FULL = 1, REFUSE_LEVEL = 2, REFUSE_BUILD = 3, REFUSE_UNKNOWN = 4 /* not in the game (any more): join */ };
-enum { MP_RUNNING = 1, MP_CROUCHED = 2 };
+enum { REFUSE_FULL = 1, REFUSE_LEVEL = 2, REFUSE_BUILD = 3, REFUSE_UNKNOWN = 4 /* not in the game (any more): join */,
+       REFUSE_MODS = 5 /* the host does not allow mods */ };
+enum { MP_RUNNING = 1, MP_CROUCHED = 2, MP_JUMPING = 4, MP_DEAD = 8 };
+enum {
+    MP_MODE_COOP = 0,
+    MP_MODE_DEATHMATCH = 1,
+    MP_MODE_TDM = 2,
+    MP_MODE_ELIMINATION = 3,
+    MP_MODE_RELIC_HUNT = 4,
+    MP_MODE_RELIC_KEEPER = 5,
+    MP_MODE_ZONES = 6,
+    MP_MODE_CONTAGION = 7,
+    MP_MODE_HUNTED = 8,
+    MP_MODE_TRIBUTE = 9,
+    MP_MODE_BLOODTHIRST = 10,
+    MP_MODE_RAID = 11,
+    MP_MODE_LAST_STAND = 12,
+    MP_MODE_ESCAPE = 13,
+    MP_MODE_COUNT = 14
+};
+
+static const char *mp_mode_id(int mode)
+{
+    static const char *const ids[MP_MODE_COUNT] = {
+        "coop", "deathmatch", "tdm", "elimination", "relic_hunt", "relic_keeper", "zones",
+        "contagion", "hunted", "tribute", "bloodthirst", "raid", "last_stand", "escape"
+    };
+    return mode >= 0 && mode < MP_MODE_COUNT ? ids[mode] : ids[0];
+}
+
+static const char *mp_mode_name(int mode)
+{
+    static const char *const names[MP_MODE_COUNT] = {
+        "Co-op", "Deathmatch", "Team Deathmatch", "Elimination", "Relic Hunt", "Relic Keeper", "Zones",
+        "Contagion", "Hunted", "Tribute", "Bloodthirst", "Raid", "Last Stand", "Escape from Innsmouth"
+    };
+    return mode >= 0 && mode < MP_MODE_COUNT ? names[mode] : names[0];
+}
+
+static int mp_mode_from_id(const char *id)
+{
+    int i;
+    if (!id || !id[0])
+        return MP_MODE_COOP;
+    for (i = 0; i < MP_MODE_COUNT; i++)
+        if (!strcmp(id, mp_mode_id(i)))
+            return i;
+    return MP_MODE_COOP;
+}
+
+static int mp_mode_is_team(int mode)
+{
+    return mode == MP_MODE_TDM || mode == MP_MODE_RELIC_HUNT || mode == MP_MODE_ZONES || mode == MP_MODE_RAID;
+}
 
 typedef struct { float x, y, z; } MpVec;
 
@@ -83,8 +135,9 @@ enum { MP_W_DEAD = 1, MP_W_DOOR = 2, MP_W_INT = 3, MP_W_FLOAT = 4,
                          taken in this level, in thousandths of the player's health, added up (protocol 9) */,
        MP_W_CMD = 12 /* "<level>/<function>/<object>": what a level script last set an object to with one of the game's
                         script functions (#230), such as a barrier, a trigger or a ladder; its value the function's
-                        number arguments (protocol 10) */ };
-#define MP_W_LAST MP_W_CMD
+                        number arguments (protocol 10) */,
+       MP_W_MATCH = 13 /* match rules, scores, lives, waves, relics, zones, tributes and extraction state (protocol 11) */ };
+#define MP_W_LAST MP_W_MATCH
 
 typedef struct {
     uint8_t type;
@@ -139,6 +192,12 @@ typedef struct {
     int difficulty;           /* the host's: 1 easy, 2 normal, 3 hard, 4 mythos; 0 as each game has it */
     int friendly_fire;        /* the host's: 1 when players' shots hurt each other */
     int coop_enemies;         /* the host's: 1 for a second of each enemy (#203) */
+    int allow_mods;           /* the host's: 1 when mod packs are allowed; 0 turns them off and refuses modded clients */
+    int mods_active;          /* a joining player: 1 when mod packs are active in this game */
+    int mode;                 /* MP_MODE_* */
+    int score_limit;          /* the host's: 0 for the mode's default */
+    int time_limit;           /* the host's: seconds, 0 for the mode's default */
+    int lives;                /* the host's: for Elimination, 0 for default (3) */
 } MpConfig;
 
 typedef struct {
@@ -150,6 +209,12 @@ typedef struct {
     int host_difficulty;      /* MP_JOIN: the difficulty the host's welcome gave, 0 for none */
     int host_friendly_fire;   /* MP_JOIN: 1 when the host's welcome said players' shots hurt each other */
     int host_coop_enemies;    /* MP_JOIN: 1 when the host's welcome said each enemy comes twice (#203) */
+    int host_allow_mods;      /* MP_JOIN: 1 when the host's welcome allowed mods */
+    int host_mode;            /* MP_JOIN: MP_MODE_* from the host's welcome */
+    int host_score_limit;     /* MP_JOIN: score limit from the host's welcome */
+    int host_time_limit;      /* MP_JOIN: time limit in seconds from the host's welcome */
+    int host_lives;           /* MP_JOIN: lives limit from the host's welcome */
+    int host_team;            /* MP_JOIN: team assigned by the host (0 none, 1 or 2) */
     uint32_t seq, last_state, last_roster, last_join, heard_host;
     MpPeer peers[MP_MAX_PLAYERS];
     void (*log)(const char *text);
@@ -189,6 +254,11 @@ static void mp_put(MpBuf *b, const void *v, size_t k)
     b->at += k;
 }
 static void mp_put8(MpBuf *b, uint8_t v) { mp_put(b, &v, 1); }
+static void mp_put16(MpBuf *b, uint16_t v)
+{
+    uint8_t e[2] = { (uint8_t)v, (uint8_t)(v >> 8) };
+    mp_put(b, e, 2);
+}
 static void mp_put32(MpBuf *b, uint32_t v)
 {
     uint8_t e[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
@@ -214,6 +284,12 @@ static void mp_get(MpBuf *b, void *v, size_t k)
     b->at += k;
 }
 static uint8_t mp_get8(MpBuf *b) { uint8_t v; mp_get(b, &v, 1); return v; }
+static uint16_t mp_get16(MpBuf *b)
+{
+    uint8_t e[2];
+    mp_get(b, e, 2);
+    return (uint16_t)(e[0] | (uint16_t)e[1] << 8);
+}
 static uint32_t mp_get32(MpBuf *b)
 {
     uint8_t e[4];
@@ -276,14 +352,14 @@ static void mp_header(MpNet *n, MpBuf *b, int kind, int slot)
 static size_t mp_body(int kind)
 {
     switch (kind) {
-    case MSG_JOIN: return MP_NAME + 4 + MP_LEVEL;
-    case MSG_WELCOME: return 2 + MP_LEVEL + 3;
+    case MSG_JOIN: return MP_NAME + 4 + MP_LEVEL + 1;
+    case MSG_WELCOME: return 2 + MP_LEVEL + 11;
     case MSG_REFUSE: return 1;
     case MSG_STATE: return 4 + 24 + 1 + 8;
     case MSG_ROSTER: return 1 + MP_MAX_PLAYERS * (1 + MP_NAME);
     case MSG_LEAVE: return 0;
     case MSG_PING: return 0;
-    case MSG_PONG: return 1 + MP_LEVEL + 1;
+    case MSG_PONG: return 1 + MP_LEVEL + 4;
     case MSG_WORLD: case MSG_WORLD_SET: return 4 + 4 + 1 + MP_WORLD_BATCH * (1 + 4 + MP_KEY + 4);
     case MSG_WORLD_ACK: return 8;
     }
@@ -737,16 +813,23 @@ static void mp_host_read(MpNet *n, MpBuf *b, int kind, uint32_t seq, const struc
             slot = i;
     if (kind == MSG_JOIN) {
         char name[MP_NAME], level[MP_LEVEL];
-        uint8_t d[MP_HEADER + 32];
+        uint8_t d[MP_HEADER + 64];
         MpBuf w = { d, sizeof d, 0, 0 };
         uint32_t build;
+        int mods_active, team;
         mp_getname(b, name, sizeof name);
         build = mp_get32(b);
         mp_getname(b, level, sizeof level);
+        mods_active = mp_get8(b);
         if (b->bad)
             return;
         if (build != n->cfg.build) {
             mp_refuse(n, REFUSE_BUILD, from);
+            return;
+        }
+        if (!n->cfg.allow_mods && mods_active) {
+            mp_refuse(n, REFUSE_MODS, from);
+            mp_say(n, "%s can't join: the host does not allow mods", name);
             return;
         }
         if (slot < 0) {
@@ -769,6 +852,7 @@ static void mp_host_read(MpNet *n, MpBuf *b, int kind, uint32_t seq, const struc
             n->last_roster = now - MP_ROSTER_MS;  /* tell everyone now */
         }
         n->peers[slot].heard = now;
+        team = mp_mode_is_team(n->cfg.mode) ? (slot % 2) + 1 : (n->cfg.mode == MP_MODE_CONTAGION ? (slot == 1 ? 2 : 1) : 0);
         mp_header(n, &w, MSG_WELCOME, slot);
         mp_put8(&w, (uint8_t)slot);
         mp_put8(&w, MP_MAX_PLAYERS);
@@ -776,6 +860,12 @@ static void mp_host_read(MpNet *n, MpBuf *b, int kind, uint32_t seq, const struc
         mp_put8(&w, (uint8_t)(n->cfg.difficulty >= 1 && n->cfg.difficulty <= 4 ? n->cfg.difficulty : 0));
         mp_put8(&w, (uint8_t)(n->cfg.friendly_fire ? 1 : 0));
         mp_put8(&w, (uint8_t)(n->cfg.coop_enemies ? 1 : 0));
+        mp_put8(&w, (uint8_t)(n->cfg.allow_mods ? 1 : 0));
+        mp_put8(&w, (uint8_t)(n->cfg.mode >= 0 && n->cfg.mode < MP_MODE_COUNT ? n->cfg.mode : 0));
+        mp_put16(&w, (uint16_t)(n->cfg.score_limit > 0 && n->cfg.score_limit <= 65535 ? n->cfg.score_limit : 0));
+        mp_put16(&w, (uint16_t)(n->cfg.time_limit > 0 && n->cfg.time_limit <= 65535 ? n->cfg.time_limit : 0));
+        mp_put8(&w, (uint8_t)(n->cfg.lives > 0 && n->cfg.lives <= 255 ? n->cfg.lives : 0));
+        mp_put8(&w, (uint8_t)team);
         mp_send(n, d, w.at, from);
         (void)level;
         return;
@@ -826,25 +916,40 @@ static void mp_join_read(MpNet *n, MpBuf *b, int kind, int sender, uint32_t seq,
         return;
     n->heard_host = now;
     if (kind == MSG_WELCOME) {
-        int slot = mp_get8(b), difficulty, friendly_fire, coop_enemies;
+        int slot = mp_get8(b), difficulty, friendly_fire, coop_enemies, allow_mods, mode, score_limit, time_limit, lives, team;
         char level[MP_LEVEL];
         mp_get8(b);
         mp_getname(b, level, sizeof level);
         difficulty = mp_get8(b);
         friendly_fire = mp_get8(b);
         coop_enemies = mp_get8(b);
+        allow_mods = mp_get8(b);
+        mode = mp_get8(b);
+        score_limit = mp_get16(b);
+        time_limit = mp_get16(b);
+        lives = mp_get8(b);
+        team = mp_get8(b);
         if (b->bad || slot < 1 || slot >= MP_MAX_PLAYERS)
             return;
         n->host_difficulty = difficulty <= 4 ? difficulty : 0;
         n->host_friendly_fire = friendly_fire == 1;
         n->host_coop_enemies = coop_enemies == 1;
+        n->host_allow_mods = allow_mods == 1;
+        n->host_mode = mode < MP_MODE_COUNT ? mode : MP_MODE_COOP;
+        n->host_score_limit = score_limit;
+        n->host_time_limit = time_limit;
+        n->host_lives = lives;
+        n->host_team = team <= 2 ? team : 0;
         if (n->slot != slot) {
-            mp_say(n, "the host answered after %u join requests: this is player %d, in %s", n->joins_sent, slot, level);
+            mp_say(n, "the host answered after %u join requests: this is player %d, in %s (%s)", n->joins_sent, slot,
+                   level, mp_mode_name(n->host_mode));
             n->joins_sent = n->join_since = 0;
             mp_world_rejoin(n);
         }
-        if (strcmp(level, n->cfg.level) != 0)
-            mp_say(n, "the host plays %s, and this game %s", level, n->cfg.level);
+        if (level[0] && strcmp(level, n->cfg.level) != 0) {
+            mp_say(n, "the host plays %s, switching from %s", level, n->cfg.level);
+            snprintf(n->cfg.level, sizeof n->cfg.level, "%s", level);
+        }
         n->slot = slot;
         n->peers[0].used = 1;
         n->peers[0].heard = now;
@@ -860,7 +965,8 @@ static void mp_join_read(MpNet *n, MpBuf *b, int kind, int sender, uint32_t seq,
         }
         n->refused = why;
         mp_say(n, "the host refused: %s", n->refused == REFUSE_FULL ? "the game is full" :
-               n->refused == REFUSE_BUILD ? "a different version of the game" : "another level");
+               n->refused == REFUSE_BUILD ? "a different version of the game" :
+               n->refused == REFUSE_MODS ? "the host does not allow mods" : "another level");
     } else if (kind == MSG_LEAVE) {
         mp_say(n, "the host quit");
         for (i = 0; i < MP_MAX_PLAYERS; i++)
@@ -997,12 +1103,17 @@ static void mp_update(MpNet *n, const MpState *state, uint32_t now)
             continue;
         if (kind == MSG_PING) {
             if (n->cfg.role == MP_HOST) {
-                uint8_t p[MP_HEADER + 1 + MP_LEVEL + 1];
+                uint8_t p[MP_HEADER + 1 + MP_LEVEL + 4];
                 MpBuf w = { p, sizeof p, 0, 0 };
+                uint8_t flags = (uint8_t)((n->cfg.allow_mods ? 1 : 0) | (n->cfg.friendly_fire ? 2 : 0) |
+                                          (n->cfg.coop_enemies ? 4 : 0));
                 mp_header(n, &w, MSG_PONG, 0);
                 mp_put8(&w, (uint8_t)mp_players(n));
                 mp_putname(&w, n->cfg.level, MP_LEVEL);
                 mp_put8(&w, (uint8_t)(n->cfg.difficulty >= 1 && n->cfg.difficulty <= 4 ? n->cfg.difficulty : 0));
+                mp_put8(&w, flags);
+                mp_put8(&w, (uint8_t)(n->cfg.mode >= 0 && n->cfg.mode < MP_MODE_COUNT ? n->cfg.mode : 0));
+                mp_put8(&w, MP_MAX_PLAYERS);
                 if (!w.bad)
                     mp_send(n, p, w.at, &from);
                 if (!mp_same_addr(&from, &n->last_pinger) || now - n->last_ping_log > 10000) {
@@ -1040,7 +1151,7 @@ static void mp_update(MpNet *n, const MpState *state, uint32_t now)
             n->slot = -1;
         }
         if (n->slot < 0 && !n->refused && now - n->last_join >= MP_JOIN_MS) {
-            uint8_t j[MP_HEADER + MP_NAME + 4 + MP_LEVEL];
+            uint8_t j[MP_HEADER + MP_NAME + 4 + MP_LEVEL + 1];
             MpBuf b = { j, sizeof j, 0, 0 };
             if (!n->join_since)
                 n->join_since = n->last_wait_log = now ? now : 1;
@@ -1055,6 +1166,7 @@ static void mp_update(MpNet *n, const MpState *state, uint32_t now)
             mp_putname(&b, n->cfg.name, MP_NAME);
             mp_put32(&b, n->cfg.build);
             mp_putname(&b, n->cfg.level, MP_LEVEL);
+            mp_put8(&b, (uint8_t)(n->cfg.mods_active ? 1 : 0));
             if (!b.bad)
                 mp_send(n, j, b.at, &n->host);
         }

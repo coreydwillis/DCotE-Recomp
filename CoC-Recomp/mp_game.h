@@ -376,6 +376,24 @@ typedef struct {
     char status_path[512];      /* where the launcher reads how the session is going */
     uint32_t last_status;
     const char *last_state;     /* the state last written, to log changes */
+    /* multi-map character donor captured from level's AddCharacter */
+    char level_char_script[260], level_char_model[MPG_MODEL_NAME];
+    /* match mode state (protocol 11) */
+    int last_attacker;
+    uint32_t last_hit_at;
+    int local_dead;
+    int local_deaths;
+    int host_deaths_seen[MP_MAX_PLAYERS];
+    uint32_t match_start, match_tick, round_over_at, blood_tick, blood_heal_until;
+    uint32_t extract_since, wave_wait_until;
+    int match_origin_set;
+    MpVec match_origin;
+    int horde_wave_spawned;
+    int horde_spawn_count;
+    int raid_hold_ms;
+    int escape_pickups_base;
+    int escape_extracted;
+    char hud[200];
 } MpSession;
 
 static MpSession mpg;
@@ -463,6 +481,18 @@ static int mpg_read_session(const char *path, MpConfig *cfg, char *why, size_t w
             cfg->friendly_fire = atoi(v) == 1;
         else if (!strcmp(line, "coop_enemies"))
             cfg->coop_enemies = atoi(v) == 1;
+        else if (!strcmp(line, "allow_mods"))
+            cfg->allow_mods = atoi(v) == 1;
+        else if (!strcmp(line, "mods_active"))
+            cfg->mods_active = atoi(v) == 1;
+        else if (!strcmp(line, "mode"))
+            cfg->mode = mp_mode_from_id(v);
+        else if (!strcmp(line, "score_limit"))
+            cfg->score_limit = atoi(v) > 0 ? atoi(v) : 0;
+        else if (!strcmp(line, "time_limit"))
+            cfg->time_limit = atoi(v) > 0 ? atoi(v) : 0;
+        else if (!strcmp(line, "lives"))
+            cfg->lives = atoi(v) > 0 ? atoi(v) : 0;
     }
     fclose(f);
     remove(path);
@@ -493,15 +523,17 @@ static int mpg_begin(const MpGameOps *ops, const MpConfig *cfg)
     memset(&mpg, 0, sizeof mpg);
     mpg.ops = *ops;
     mpg.started_at = time(NULL);
+    mpg.last_attacker = -1;
     for (i = 0; i < MP_MAX_PLAYERS; i++)
         mpg.remote[i].id = mpg.remote[i].ff_id = -1;
     snprintf(mpg.level_now, sizeof mpg.level_now, "%s", cfg->level);
-    mpg_say("multiplayer, protocol version %d: %s as %s, level %s", MP_VERSION,
-            cfg->role == MP_HOST ? "hosting" : "joining", cfg->name, cfg->level);
-    if (cfg->role == MP_HOST)
+    mpg_say("multiplayer, protocol version %d: %s as %s, level %s, mode %s", MP_VERSION,
+            cfg->role == MP_HOST ? "hosting" : "joining", cfg->name, cfg->level, mp_mode_name(cfg->mode));
+    if (cfg->role == MP_HOST) {
+        mpg_say("mods %s", cfg->allow_mods ? "allowed" : "off (enforced on every player)");
         mpg_say("friendly fire %s", cfg->friendly_fire ? "on: players' shots hurt each other" : "off");
-    if (cfg->role == MP_HOST)
         mpg_say("co-op enemies %s", cfg->coop_enemies ? "on: each enemy comes twice" : "off");
+    }
     if (!mp_open(&mpg.net, cfg, mpg_log_line)) {
         mpg_say("multiplayer is off: %s", mpg.net.error);
         return 0;
@@ -564,11 +596,14 @@ static void mpg_menu_ready(void)
             mpg.ops.set_difficulty(d);
             mpg_say("difficulty %s, as the host chose", names[d]);
         }
-        if (mpg.net.cfg.role != MP_HOST)
+        if (mpg.net.cfg.role != MP_HOST) {
+            mpg_say("mode %s, mods %s, as the host chose", mp_mode_name(mpg.net.host_mode),
+                    mpg.net.host_allow_mods ? "allowed" : "off");
             mpg_say("friendly fire %s, as the host chose", mpg.net.host_friendly_fire ? "on" : "off");
-        if (mpg.net.cfg.role != MP_HOST)
             mpg_say("co-op enemies %s, as the host chose", mpg.net.host_coop_enemies ? "on" : "off");
+        }
     }
+    snprintf(mpg.level_now, sizeof mpg.level_now, "%s", mpg.net.cfg.level);
     mpg_say("starting %s", mpg.net.cfg.level);
     mpg.ops.start_level(mpg.net.cfg.level);
 }
@@ -612,6 +647,14 @@ static void mpg_new_level(void)
     memset(mpg.event_settle, 0, sizeof mpg.event_settle);
     memset(mpg.event_read, 0, sizeof mpg.event_read);
     mpg.objects_seen = 0;
+    mpg.level_char_script[0] = 0;
+    mpg.level_char_model[0] = 0;
+    mpg.match_origin_set = 0;
+    mpg.horde_wave_spawned = 0;
+    mpg.horde_spawn_count = 0;
+    mpg.extract_since = 0;
+    mpg.escape_extracted = 0;
+    mpg.last_attacker = -1;
 }
 
 static int mpg_lower(int c) { return c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c; }
@@ -752,16 +795,22 @@ static float mpg_distance(MpVec a, MpVec b)
     return sqrtf(x * x + y * y);
 }
 
-/* The startup script of a character that stands for another player: the level's own stats-only script, so nothing
- * else of the level's story runs on it. */
+/* The startup script of a character that stands for another player: 01 House uses its stats-only script; other levels
+ * reuse the first non-player character script the level loaded. */
 static const char *mpg_startup_script(const char *level)
 {
     if (!level[0])
         return NULL;
     if (!strcmp(level, "01_HOUSE"))
         return "scripts\\01_HOUSE\\Stage1Hybrids.hfs";
+    if (mpg.level_char_script[0])
+        return mpg.level_char_script;
     return NULL;
 }
+
+static int mpg_model_kind(const char *model, int *type, int *variant);
+static int mpg_mode(void);
+static int mpg_team_of(int slot);
 
 static void mpg_spawn(int slot, MpVec at, uint32_t now)
 {
@@ -797,14 +846,27 @@ static void mpg_spawn(int slot, MpVec at, uint32_t now)
             r->retry = now + 30000;
             return;
         }
-        if (slot == 0)
-            mpg.ops.create_model(model, MPG_JACK_TYPE, MPG_JACK_VARIANT);
-        else
-            mpg.ops.create_model(model, MPG_POLICE_TYPE, slot % 4);
+        if (!strcmp(mpg.level_now, "01_HOUSE")) {
+            int team = mpg_team_of(slot);
+            if (slot == 0 && team != 2)
+                mpg.ops.create_model(model, MPG_JACK_TYPE, MPG_JACK_VARIANT);
+            else
+                mpg.ops.create_model(model, MPG_POLICE_TYPE, (team == 2 ? 2 : 0) + (slot % 2));
+        } else {
+            int type = MPG_POLICE_TYPE, variant = 0;
+            if (!mpg.level_char_model[0] || !mpg_model_kind(mpg.level_char_model, &type, &variant)) {
+                mpg_say("player %d can't be shown: %s has no usable character model yet", slot, mpg.level_now);
+                r->retry = now + 3000;
+                return;
+            }
+            mpg.ops.create_model(model, type, variant);
+        }
         r->model_made = 1;
         r->model_count = mpg.ops.rd32(MPG_MODEL_COUNT);
     }
+    mpg.adding = 1;
     r->id = mpg.ops.add_character(name, script, model);
+    mpg.adding = 0;
     if (r->id < 0) {
         mpg_say("player %d: no room for another character in this level", slot);
         return;
@@ -958,6 +1020,14 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
     }
     if (now - r->last_order < MPG_ORDER_MS || !mpg_placed(target))
         return;
+    if (s->flags & MP_DEAD) {
+        if (r->walking) {
+            mpg_point(here);
+            mpg.ops.move_to(mover, mpg.ops.point, 0);
+            r->walking = 0;
+        }
+        return;
+    }
     away = mpg_distance(here, target);
     run = (s->flags & MP_RUNNING) || speed > MPG_RUN || away > MPG_CATCH_UP;
     /* stuck: the character stays where it is while the player is away from it (a door, or no path there) */
@@ -965,7 +1035,8 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
         r->still = here;
         r->still_at = now;
     }
-    if (away > MPG_FAR || fabsf(here.z - target.z) > MPG_FLOOR || now - r->still_at > MPG_STUCK_MS) {
+    if (away > MPG_FAR || (!(s->flags & MP_JUMPING) && fabsf(here.z - target.z) > MPG_FLOOR) ||
+        now - r->still_at > MPG_STUCK_MS) {
         if (r->tp_at || (int32_t)(now - r->tp_next) < 0)
             return;   /* the last teleport isn't checked yet, or the game undid it a moment ago */
         mpg_point(target);
@@ -1432,10 +1503,12 @@ static void mpg_write_status(uint32_t now, int in_level)
     f = fopen(mpg.status_path, "w");
     if (!f)
         return;
-    fprintf(f, "state=%s\nrole=%s\nslot=%d\nplayers=%d\n", state, mpg.net.cfg.role == MP_HOST ? "host" : "join",
-            mpg.net.slot, mp_players(&mpg.net));
+    fprintf(f, "state=%s\nrole=%s\nslot=%d\nplayers=%d\nmode=%s\n", state, mpg.net.cfg.role == MP_HOST ? "host" : "join",
+            mpg.net.slot, mp_players(&mpg.net), mp_mode_id(mpg_mode()));
     if (mpg.net.refused)
-        fprintf(f, "reason=%s\n", mpg.net.refused == REFUSE_FULL ? "full" : mpg.net.refused == REFUSE_BUILD ? "version" : "level");
+        fprintf(f, "reason=%s\n", mpg.net.refused == REFUSE_FULL ? "full" :
+                mpg.net.refused == REFUSE_BUILD ? "version" :
+                mpg.net.refused == REFUSE_MODS ? "mods" : "level");
     for (i = 0; i < MP_MAX_PLAYERS; i++)
         if (i == mpg.net.slot)
             fprintf(f, "player%d=%s\n", i, mpg.net.cfg.name);
@@ -1956,12 +2029,114 @@ static int mpg_coop_on(void)
     return mpg.net.cfg.role == MP_HOST ? mpg.net.cfg.coop_enemies : mpg.net.host_coop_enemies;
 }
 
+static int mpg_mode(void)
+{
+    return mpg.net.cfg.role == MP_HOST ? mpg.net.cfg.mode : mpg.net.host_mode;
+}
+
+static int mpg_allow_mods(void)
+{
+    return mpg.net.cfg.role == MP_HOST ? mpg.net.cfg.allow_mods : mpg.net.host_allow_mods;
+}
+
+static int mpg_score_limit(void)
+{
+    int v = mpg.net.cfg.role == MP_HOST ? mpg.net.cfg.score_limit : mpg.net.host_score_limit;
+    if (v > 0)
+        return v;
+    switch (mpg_mode()) {
+    case MP_MODE_DEATHMATCH:
+    case MP_MODE_TRIBUTE:
+    case MP_MODE_BLOODTHIRST: return 10;
+    case MP_MODE_TDM: return 20;
+    case MP_MODE_RELIC_HUNT: return 3;
+    case MP_MODE_RELIC_KEEPER:
+    case MP_MODE_HUNTED: return 60;
+    case MP_MODE_ZONES: return 100;
+    case MP_MODE_RAID: return 3;
+    default: return 0;
+    }
+}
+
+static int mpg_time_limit(void)
+{
+    int v = mpg.net.cfg.role == MP_HOST ? mpg.net.cfg.time_limit : mpg.net.host_time_limit;
+    if (v > 0)
+        return v;
+    switch (mpg_mode()) {
+    case MP_MODE_COOP:
+    case MP_MODE_LAST_STAND: return 0;
+    case MP_MODE_CONTAGION: return 180;
+    case MP_MODE_ESCAPE: return 900;
+    default: return 600;
+    }
+}
+
+static int mpg_lives_limit(void)
+{
+    int v = mpg.net.cfg.role == MP_HOST ? mpg.net.cfg.lives : mpg.net.host_lives;
+    int m = mpg_mode();
+    if (m == MP_MODE_ESCAPE)
+        return 1;
+    if (m == MP_MODE_ELIMINATION)
+        return v > 0 ? v : 3;
+    return 0;
+}
+
+static int mpg_match_get(const char *key, int32_t def)
+{
+    int32_t v = def;
+    return mp_world_value(&mpg.net, MP_W_MATCH, key, &v) ? v : def;
+}
+
+static void mpg_match_set(const char *key, int32_t value)
+{
+    mp_world_set(&mpg.net, MP_W_MATCH, key, value);
+}
+
+static int mpg_team_of(int slot)
+{
+    char key[24];
+    int m = mpg_mode();
+    int32_t v;
+    if (slot < 0 || slot >= MP_MAX_PLAYERS)
+        return 0;
+    snprintf(key, sizeof key, "t/%d", slot);
+    if (mp_world_value(&mpg.net, MP_W_MATCH, key, &v) && (v == 1 || v == 2))
+        return (int)v;
+    if (mp_mode_is_team(m))
+        return (slot % 2) + 1;
+    if (m == MP_MODE_CONTAGION)
+        return slot == 1 ? 2 : 1;
+    return 0;
+}
+
+/* Whether this player's shots can hurt the player in slot `other`. */
+static int mpg_can_hit(int other)
+{
+    int m = mpg_mode();
+    int ff = mpg.net.cfg.role == MP_HOST ? mpg.net.cfg.friendly_fire : mpg.net.host_friendly_fire;
+    if (m == MP_MODE_COOP || m == MP_MODE_LAST_STAND)
+        return ff;
+    if (mp_mode_is_team(m) || m == MP_MODE_CONTAGION)
+        return mpg_team_of(other) != mpg_team_of(mpg.net.slot) || ff;
+    return 1;   /* all free-for-all and PvP modes */
+}
+
 /* The game's AddCharacter (0x5C9B20) was called: a level adds a character. The Windows hook and DCotE Recomp call this
- * before the game adds it. Characters this code adds (other players, second enemies) and the player aren't kept. */
+ * before the game adds it. Characters this code adds (other players, second enemies, horde waves) aren't kept. */
 static void mpg_character_added(int player, const char *name, const char *script, const char *model)
 {
     struct MpAdded *a;
-    if (!mpg.on || mpg.adding || player || !name || !script || !model || !mpg_coop_on() || !strncmp(name, "MpPlayer", 8))
+    if (!mpg.on || mpg.adding || player || !name || !script || !model || !strncmp(name, "MpPlayer", 8) ||
+        !strncmp(name, "MpHorde", 7))
+        return;
+    if (!mpg.level_char_script[0] && strlen(script) < sizeof mpg.level_char_script &&
+        strlen(model) < sizeof mpg.level_char_model) {
+        snprintf(mpg.level_char_script, sizeof mpg.level_char_script, "%s", script);
+        snprintf(mpg.level_char_model, sizeof mpg.level_char_model, "%s", model);
+    }
+    if (!mpg_coop_on() && mpg_mode() != MP_MODE_LAST_STAND)
         return;
     if (mpg.added_count >= MPG_ADDED_MAX || strlen(name) + 2 > sizeof a->name || strlen(model) + 2 > MPG_MODEL_NAME ||
         strlen(script) + 1 > sizeof a->script)
@@ -2116,7 +2291,7 @@ static void mpg_coop_enemies(uint32_t now)
 
 static void mpg_friendly_fire(uint32_t player, uint32_t now)
 {
-    int i, on = mpg.net.cfg.role == MP_HOST ? mpg.net.cfg.friendly_fire : mpg.net.host_friendly_fire;
+    int i;
     char key[MPG_LEVEL + 32];
     uint32_t death;
     if (!mpg.ops.rdf || !mpg.ops.wrf || !mpg.level_now[0] || strlen(mpg.level_now) + 8 >= MP_KEY || !mpg.level_since || mpg.unloading || mpg.net.slot < 0)
@@ -2124,6 +2299,7 @@ static void mpg_friendly_fire(uint32_t player, uint32_t now)
     for (i = 0; i < MP_MAX_PLAYERS; i++) {
         MpRemote *r = &mpg.remote[i];
         uint32_t c = i != mpg.net.slot && r->id >= 0 ? mpg_find(r->id) : 0;
+        int on = mpg_can_hit(i);
         float health, full;
         if (!c)
             continue;
@@ -2153,6 +2329,8 @@ static void mpg_friendly_fire(uint32_t player, uint32_t now)
             snprintf(key, sizeof key, "%s/%d/%d", mpg.level_now, i, mpg.net.slot);
             mp_world_value(&mpg.net, MP_W_HURT, key, &total);
             mp_world_set(&mpg.net, MP_W_HURT, key, total + add);
+            if (mpg_mode() == MP_MODE_BLOODTHIRST)
+                mpg.blood_heal_until = (now + 4000u) | 1u;   /* hitting others pauses drain and restores vigor */
             mpg_say("hit player %d's character: %.1f%% of a player's health, shared", i, add / 10.0f);
         }
     }
@@ -2174,11 +2352,13 @@ static void mpg_friendly_fire(uint32_t player, uint32_t now)
         mpg.hurt_taken[i] = total;
         if (!mpg.ops.hurt_player || !player || (death && (mpg.ops.rd32(death) & 0xff)))
             continue;
+        mpg.last_attacker = i;
+        mpg.last_hit_at = now ? now : 1;
+        mpg.extract_since = 0;   /* a hit interrupts extraction in Escape from Innsmouth */
         mpg.ops.hurt_player(part > (int32_t)MPG_HURT_SCALE ? 1.0f : part / MPG_HURT_SCALE);
         mpg_say("player %d's shot hit this player: %.1f%% of its health", i, part / 10.0f);
     }
     mpg.hurt_ready = 1;
-    (void)now;
 }
 
 /* ---- who joins and leaves ------------------------------------------------------------------- */
@@ -2302,7 +2482,657 @@ static void mpg_players(uint32_t now)
     }
 }
 
-/* What the screen says once the level has started: a host that doesn't answer, else who joined or left */
+/* ---- multiplayer modes (docs/multiplayer-modes.md, protocol 11) ------------------------------ */
+
+static const char *mpg_slot_name(int slot)
+{
+    if (slot == mpg.net.slot)
+        return mpg.net.cfg.name;
+    if (slot >= 0 && slot < MP_MAX_PLAYERS && mpg.net.peers[slot].used && mpg.net.peers[slot].name[0])
+        return mpg.net.peers[slot].name;
+    return "Player";
+}
+
+static int mpg_slot_active(int slot)
+{
+    return slot >= 0 && slot < MP_MAX_PLAYERS && (slot == mpg.net.slot || mpg.net.peers[slot].used);
+}
+
+static int mpg_slot_pos(int slot, MpVec here, uint32_t now, MpVec *out)
+{
+    MpState s;
+    if (slot == mpg.net.slot) {
+        *out = here;
+        return mpg_placed(here);
+    }
+    if (!mp_remote(&mpg.net, slot, now, &s) || !mpg_placed(s.pos))
+        return 0;
+    *out = s.pos;
+    return 1;
+}
+
+/* Map-relative anchor point for objectives, relics, zones and exits (index 0..3). */
+static MpVec mpg_anchor(int index)
+{
+    static const float off[4][2] = { { 0.0f, 0.0f }, { 450.0f, 0.0f }, { -450.0f, 0.0f }, { 0.0f, 500.0f } };
+    MpVec p = mpg.match_origin;
+    int k = index >= 0 && index < 4 ? index : 0;
+    p.x += off[k][0];
+    p.y += off[k][1];
+    return p;
+}
+
+/* Counts total pickups marked taken in the shared world (for Escape from Innsmouth loot score). */
+static int mpg_pickups_taken(void)
+{
+    int i, count = 0;
+    for (i = 0; i < mpg.net.world.count; i++)
+        if (mpg.net.world.e[i].type == MP_W_TAKEN && mpg.net.world.e[i].value == 1)
+            count++;
+    return count;
+}
+
+/* Spawns a wave of enemies for Last Stand (co-op horde, #211) using the level's hostile character templates. */
+static void mpg_horde_spawn(int wave, MpVec near_pos)
+{
+    int want = 2 + wave * 2, i, made = 0, tmpl = -1;
+    for (i = 0; i < mpg.added_count; i++) {
+        uint32_t c = mpg_char_named(mpg.added[i].name);
+        if (c && mpg.ops.rdf && mpg.ops.rdf(c + MPG_CHAR_FRIENDLY) < 0.5f &&
+            mpg.ops.rdf(c + MPG_CHAR_AI_TARGET) >= 0.5f) {
+            tmpl = i;
+            break;
+        }
+    }
+    if (tmpl < 0 && mpg.added_count > 0)
+        tmpl = 0;
+    if (tmpl < 0)
+        return;
+    for (i = 0; i < want; i++) {
+        char name[32], model[32];
+        int type, variant;
+        int32_t id;
+        uint32_t c;
+        if (mpg_chars_used() + MP_MAX_PLAYERS + 2 >= MPG_CHAR_COUNT ||
+            mpg.ops.rd32(MPG_MODEL_COUNT) + 1 + MP_MAX_PLAYERS >= MPG_MODEL_MAX)
+            break;
+        if (!mpg_model_kind(mpg.added[tmpl].model, &type, &variant))
+            break;
+        snprintf(name, sizeof name, "MpHorde_W%u_%u", (unsigned)(wave & 0xFFFF), (unsigned)(i & 0xFF));
+        snprintf(model, sizeof model, "MpHM_%u_%u", (unsigned)(wave & 0xFFFF), (unsigned)(i & 0xFF));
+        mpg.adding = 1;
+        mpg.ops.create_model(model, type, variant);
+        id = mpg.ops.add_character(name, mpg.added[tmpl].script, model);
+        mpg.adding = 0;
+        if (id < 0)
+            break;
+        mpg.ops.activate(id);
+        c = mpg_find(id);
+        if (c && mpg.ops.rd32(c + MPG_CHAR_MOVER) && mpg_placed(near_pos)) {
+            MpVec at = near_pos;
+            float ang = (float)i * 1.2566f;
+            at.x += cosf(ang) * 320.0f;
+            at.y += sinf(ang) * 320.0f;
+            mpg_point(at);
+            mpg.ops.teleport(mpg.ops.rd32(c + MPG_CHAR_MOVER), mpg.ops.point);
+        }
+        made++;
+    }
+    mpg.horde_spawn_count = made;
+    mpg_say("Last Stand wave %d: spawned %d enemies", wave, made);
+}
+
+static int mpg_horde_alive(int wave)
+{
+    char prefix[24];
+    int i, alive = 0;
+    snprintf(prefix, sizeof prefix, "MpHorde_W%d_", wave);
+    for (i = 0; i < MPG_CHAR_COUNT; i++) {
+        uint32_t c = mpg_char(i), death;
+        char name[32];
+        if (!(mpg.ops.rd32(c) & 0xFF))
+            continue;
+        mpg_char_name(c, name, sizeof name);
+        if (strncmp(name, prefix, strlen(prefix)))
+            continue;
+        death = mpg.ops.rd32(c + MPG_CHAR_DEATH);
+        if (!death || !(mpg.ops.rd32(death) & 0xFF))
+            alive++;
+    }
+    return alive;
+}
+
+/* Host starts (or restarts) a match round in the shared world table. */
+static void mpg_match_reset(int round_num, uint32_t now)
+{
+    int i, m = mpg_mode(), lives = mpg_lives_limit();
+    char key[24];
+    mpg.match_start = now ? now : 1;
+    mpg.round_over_at = 0;
+    mpg.horde_wave_spawned = 0;
+    mpg.horde_spawn_count = 0;
+    mpg.raid_hold_ms = 0;
+    mpg.wave_wait_until = 0;
+    mpg_match_set("phase", 1);
+    mpg_match_set("round", round_num);
+    mpg_match_set("win", 0);
+    mpg_match_set("rem", mpg_time_limit());
+    mpg_match_set("ts/1", 0);
+    mpg_match_set("ts/2", 0);
+    mpg_match_set("relic/0", 0);
+    mpg_match_set("relic/1", 0);
+    mpg_match_set("relic/2", 0);
+    mpg_match_set("zone/0", 0);
+    mpg_match_set("zone/1", 0);
+    mpg_match_set("zone/2", 0);
+    mpg_match_set("raid/obj", 0);
+    mpg_match_set("raid/pct", 0);
+    mpg_match_set("trib/n", 0);
+    mpg_match_set("hunted", 1);
+    mpg_match_set("wave", m == MP_MODE_LAST_STAND ? 1 : 0);
+    mpg_match_set("wave_left", 0);
+    mpg_match_set("wave_kills", 0);
+    for (i = 0; i < MP_MAX_PLAYERS; i++) {
+        int team = 0;
+        if (mp_mode_is_team(m))
+            team = ((i + (m == MP_MODE_RAID && (round_num % 2 == 0) ? 1 : 0)) % 2) + 1;
+        else if (m == MP_MODE_CONTAGION)
+            team = i == 1 ? 2 : 1;
+        snprintf(key, sizeof key, "k/%d", i); mpg_match_set(key, 0);
+        snprintf(key, sizeof key, "d/%d", i); mpg_match_set(key, 0);
+        snprintf(key, sizeof key, "s/%d", i); mpg_match_set(key, 0);
+        snprintf(key, sizeof key, "l/%d", i); mpg_match_set(key, lives);
+        snprintf(key, sizeof key, "t/%d", i); mpg_match_set(key, team);
+        snprintf(key, sizeof key, "inf/%d", i); mpg_match_set(key, m == MP_MODE_CONTAGION && i == 1 ? 1 : 0);
+        snprintf(key, sizeof key, "ext/%d", i); mpg_match_set(key, 0);
+        snprintf(key, sizeof key, "loot/%d", i); mpg_match_set(key, 0);
+    }
+    mpg_say("match %s round %d started", mp_mode_name(m), round_num);
+}
+
+static void mpg_match_finish(int winner, uint32_t now)
+{
+    mpg_match_set("phase", 2);
+    mpg_match_set("win", winner);
+    mpg.round_over_at = now ? now : 1;
+    mpg_say("match %s round over: winner %d", mp_mode_name(mpg_mode()), winner);
+}
+
+static void mpg_match_winner_text(int win, char *out, size_t size)
+{
+    if (win >= 1 && win <= MP_MAX_PLAYERS)
+        snprintf(out, size, "%s wins!", mpg_slot_name(win - 1));
+    else if (win == 101)
+        snprintf(out, size, "Team 1 wins!");
+    else if (win == 102)
+        snprintf(out, size, "Team 2 wins!");
+    else if (win == 103)
+        snprintf(out, size, "Humans win!");
+    else if (win == 104)
+        snprintf(out, size, "Deep Ones win!");
+    else
+        snprintf(out, size, "Draw!");
+}
+
+static void mpg_match_process_death(int victim, int attacker, MpVec here, uint32_t now)
+{
+    char key[24];
+    int m = mpg_mode(), limit = mpg_score_limit();
+    snprintf(key, sizeof key, "d/%d", victim);
+    mpg_match_set(key, mpg_match_get(key, 0) + 1);
+    if (attacker >= 0 && attacker < MP_MAX_PLAYERS && attacker != victim) {
+        int k;
+        snprintf(key, sizeof key, "k/%d", attacker);
+        k = mpg_match_get(key, 0) + 1;
+        mpg_match_set(key, k);
+        if (m == MP_MODE_DEATHMATCH || m == MP_MODE_BLOODTHIRST) {
+            snprintf(key, sizeof key, "s/%d", attacker);
+            mpg_match_set(key, k);
+            if (limit > 0 && k >= limit)
+                mpg_match_finish(attacker + 1, now);
+        } else if (m == MP_MODE_TDM) {
+            int team = mpg_team_of(attacker);
+            if (team == 1 || team == 2) {
+                int ts;
+                snprintf(key, sizeof key, "ts/%d", team);
+                ts = mpg_match_get(key, 0) + 1;
+                mpg_match_set(key, ts);
+                if (limit > 0 && ts >= limit)
+                    mpg_match_finish(100 + team, now);
+            }
+        }
+    }
+    /* Drop any carried relic on death */
+    if (m == MP_MODE_RELIC_KEEPER && mpg_match_get("relic/0", 0) == victim + 1)
+        mpg_match_set("relic/0", 0);
+    if (m == MP_MODE_RELIC_HUNT) {
+        if (mpg_match_get("relic/1", 0) == victim + 1) mpg_match_set("relic/1", 0);
+        if (mpg_match_get("relic/2", 0) == victim + 1) mpg_match_set("relic/2", 0);
+    }
+    /* Elimination / Escape lives */
+    if (m == MP_MODE_ELIMINATION || m == MP_MODE_ESCAPE) {
+        int left;
+        snprintf(key, sizeof key, "l/%d", victim);
+        left = mpg_match_get(key, mpg_lives_limit()) - 1;
+        if (left < 0) left = 0;
+        mpg_match_set(key, left);
+        if (m == MP_MODE_ESCAPE && left == 0) {
+            snprintf(key, sizeof key, "loot/%d", victim);
+            mpg_match_set(key, 0);
+        }
+    }
+    /* Contagion: killed human joins the Deep Ones */
+    if (m == MP_MODE_CONTAGION) {
+        snprintf(key, sizeof key, "inf/%d", victim);
+        mpg_match_set(key, 1);
+        snprintf(key, sizeof key, "t/%d", victim);
+        mpg_match_set(key, 2);
+    }
+    /* Hunted: killing the marked player passes the mark to the killer */
+    if (m == MP_MODE_HUNTED && mpg_match_get("hunted", 1) == victim + 1 &&
+        attacker >= 0 && attacker < MP_MAX_PLAYERS && attacker != victim) {
+        mpg_match_set("hunted", attacker + 1);
+    }
+    /* Tribute: drop a gold token at the victim's position */
+    if (m == MP_MODE_TRIBUTE) {
+        MpVec vp;
+        int n = mpg_match_get("trib/n", 0);
+        if (n < 16 && mpg_slot_pos(victim, here, now, &vp)) {
+            snprintf(key, sizeof key, "tx/%d", n); mpg_match_set(key, (int32_t)vp.x);
+            snprintf(key, sizeof key, "ty/%d", n); mpg_match_set(key, (int32_t)vp.y);
+            snprintf(key, sizeof key, "tv/%d", n); mpg_match_set(key, victim + 1);
+            snprintf(key, sizeof key, "tok/%d", n); mpg_match_set(key, 1);
+            mpg_match_set("trib/n", n + 1);
+        }
+    }
+}
+
+static void mpg_match_format_hud(int m, int phase, int rem, int limit)
+{
+    char key[24], win_text[64];
+    int my = mpg.net.slot;
+    mpg.hud[0] = 0;
+    if (m == MP_MODE_COOP)
+        return;
+    if (phase == 2) {
+        mpg_match_winner_text(mpg_match_get("win", 0), win_text, sizeof win_text);
+        snprintf(mpg.hud, sizeof mpg.hud, "%s: %s Next round soon.", mp_mode_name(m), win_text);
+        return;
+    }
+    if (m == MP_MODE_ESCAPE) {
+        /* Escape from Innsmouth keeps the screen empty except extraction countdown and extracted state. */
+        if (mpg.escape_extracted)
+            snprintf(mpg.hud, sizeof mpg.hud, "Extracted! Loot banked: %d", mpg_match_get("loot/0", 0));
+        else if (mpg.extract_since)
+            snprintf(mpg.hud, sizeof mpg.hud, "Extracting... stay still and avoid hits");
+        return;
+    }
+    if (m == MP_MODE_DEATHMATCH || m == MP_MODE_BLOODTHIRST) {
+        int i, best = -1, best_s = -1, mine;
+        snprintf(key, sizeof key, "s/%d", my);
+        mine = mpg_match_get(key, 0);
+        for (i = 0; i < MP_MAX_PLAYERS; i++) {
+            int s;
+            if (!mpg_slot_active(i)) continue;
+            snprintf(key, sizeof key, "s/%d", i);
+            s = mpg_match_get(key, 0);
+            if (s > best_s) { best_s = s; best = i; }
+        }
+        snprintf(mpg.hud, sizeof mpg.hud, "%s | %02d:%02d | Kills: %d/%d | Leader: %s (%d)",
+                 mp_mode_name(m), rem / 60, rem % 60, mine, limit,
+                 best >= 0 ? mpg_slot_name(best) : "-", best_s > 0 ? best_s : 0);
+    } else if (m == MP_MODE_TDM) {
+        snprintf(mpg.hud, sizeof mpg.hud, "Team Deathmatch | %02d:%02d | Team 1: %d - Team 2: %d (to %d)",
+                 rem / 60, rem % 60, mpg_match_get("ts/1", 0), mpg_match_get("ts/2", 0), limit);
+    } else if (m == MP_MODE_ELIMINATION) {
+        int i, alive = 0, mine;
+        snprintf(key, sizeof key, "l/%d", my);
+        mine = mpg_match_get(key, mpg_lives_limit());
+        for (i = 0; i < MP_MAX_PLAYERS; i++) {
+            if (!mpg_slot_active(i)) continue;
+            snprintf(key, sizeof key, "l/%d", i);
+            if (mpg_match_get(key, mpg_lives_limit()) > 0) alive++;
+        }
+        snprintf(mpg.hud, sizeof mpg.hud, "Elimination | %02d:%02d | Lives: %d | Alive: %d",
+                 rem / 60, rem % 60, mine, alive);
+    } else if (m == MP_MODE_RELIC_HUNT) {
+        int c1 = mpg_match_get("relic/1", 0), c2 = mpg_match_get("relic/2", 0);
+        snprintf(mpg.hud, sizeof mpg.hud, "Relic Hunt | %02d:%02d | T1 %d - T2 %d (to %d) | Relics: %s / %s",
+                 rem / 60, rem % 60, mpg_match_get("ts/1", 0), mpg_match_get("ts/2", 0), limit,
+                 c1 ? mpg_slot_name(c1 - 1) : "base", c2 ? mpg_slot_name(c2 - 1) : "base");
+    } else if (m == MP_MODE_RELIC_KEEPER) {
+        int c = mpg_match_get("relic/0", 0), mine;
+        snprintf(key, sizeof key, "s/%d", my);
+        mine = mpg_match_get(key, 0);
+        snprintf(mpg.hud, sizeof mpg.hud, "Relic Keeper | %02d:%02d | Carrier: %s | Score: %d/%d",
+                 rem / 60, rem % 60, c ? mpg_slot_name(c - 1) : "none", mine, limit);
+    } else if (m == MP_MODE_ZONES) {
+        static const char zc[3] = { '-', '1', '2' };
+        int z0 = mpg_match_get("zone/0", 0), z1 = mpg_match_get("zone/1", 0), z2 = mpg_match_get("zone/2", 0);
+        snprintf(mpg.hud, sizeof mpg.hud, "Zones | %02d:%02d | A:%c B:%c C:%c | T1 %d - T2 %d (to %d)",
+                 rem / 60, rem % 60, zc[z0 >= 0 && z0 <= 2 ? z0 : 0], zc[z1 >= 0 && z1 <= 2 ? z1 : 0],
+                 zc[z2 >= 0 && z2 <= 2 ? z2 : 0], mpg_match_get("ts/1", 0), mpg_match_get("ts/2", 0), limit);
+    } else if (m == MP_MODE_CONTAGION) {
+        int i, humans = 0, deep = 0;
+        for (i = 0; i < MP_MAX_PLAYERS; i++) {
+            if (!mpg_slot_active(i)) continue;
+            snprintf(key, sizeof key, "inf/%d", i);
+            if (mpg_match_get(key, 0)) deep++; else humans++;
+        }
+        snprintf(mpg.hud, sizeof mpg.hud, "Contagion | %02d:%02d | Humans: %d | Deep Ones: %d",
+                 rem / 60, rem % 60, humans, deep);
+    } else if (m == MP_MODE_HUNTED) {
+        int h = mpg_match_get("hunted", 1), mine;
+        snprintf(key, sizeof key, "s/%d", my);
+        mine = mpg_match_get(key, 0);
+        snprintf(mpg.hud, sizeof mpg.hud, "Hunted | %02d:%02d | Target: %s | Score: %d/%d",
+                 rem / 60, rem % 60, mpg_slot_name(h - 1), mine, limit);
+    } else if (m == MP_MODE_TRIBUTE) {
+        int i, dropped = 0, n = mpg_match_get("trib/n", 0), mine;
+        snprintf(key, sizeof key, "s/%d", my);
+        mine = mpg_match_get(key, 0);
+        for (i = 0; i < n && i < 16; i++) {
+            snprintf(key, sizeof key, "tok/%d", i);
+            if (mpg_match_get(key, 0)) dropped++;
+        }
+        snprintf(mpg.hud, sizeof mpg.hud, "Tribute | %02d:%02d | Gold: %d/%d | Dropped: %d",
+                 rem / 60, rem % 60, mine, limit, dropped);
+    } else if (m == MP_MODE_RAID) {
+        int obj = mpg_match_get("raid/obj", 0), pct = mpg_match_get("raid/pct", 0), rd = mpg_match_get("round", 1);
+        snprintf(mpg.hud, sizeof mpg.hud, "Raid R%d | %02d:%02d | Objective %c (%d%%) | T1 %d - T2 %d",
+                 rd, rem / 60, rem % 60, 'A' + (obj >= 0 && obj <= 2 ? obj : 0), pct,
+                 mpg_match_get("ts/1", 0), mpg_match_get("ts/2", 0));
+    } else if (m == MP_MODE_LAST_STAND) {
+        snprintf(mpg.hud, sizeof mpg.hud, "Last Stand | Wave %d | Enemies: %d | Kills: %d",
+                 mpg_match_get("wave", 1), mpg_match_get("wave_left", 0), mpg_match_get("wave_kills", 0));
+    }
+}
+
+static void mpg_match_frame(uint32_t player, MpVec here, uint32_t now)
+{
+    int m = mpg_mode(), phase, rem, limit = mpg_score_limit(), i;
+    uint32_t death = player ? mpg.ops.rd32(player + MPG_CHAR_DEATH) : 0;
+    int dead = death && (mpg.ops.rd32(death) & 0xFF);
+    char key[24];
+    if (m == MP_MODE_COOP || !mpg.level_since || mpg.unloading || mpg.net.slot < 0) {
+        mpg.hud[0] = 0;
+        return;
+    }
+    if (!mpg.match_origin_set && mpg_placed(here)) {
+        mpg.match_origin = here;
+        mpg.match_origin_set = 1;
+        mpg.escape_pickups_base = mpg_pickups_taken();
+    }
+    /* Local death edge: report death + recent attacker to host */
+    if (dead && !mpg.local_dead) {
+        int atk = mpg.last_attacker >= 0 && now - mpg.last_hit_at <= 10000u ? mpg.last_attacker : -1;
+        mpg.local_dead = 1;
+        mpg.local_deaths++;
+        mpg.extract_since = 0;
+        snprintf(key, sizeof key, "kd/%d", mpg.net.slot);
+        mpg_match_set(key, (mpg.local_deaths << 8) | (atk >= 0 ? atk + 1 : 0));
+    } else if (!dead && mpg.local_dead) {
+        mpg.local_dead = 0;
+    }
+    /* Bloodthirst: drain local player health while alive in an active round unless recently dealt a hit */
+    if (m == MP_MODE_BLOODTHIRST && mpg_match_get("phase", 0) == 1 && !dead && mpg.ops.hurt_player) {
+        if (!mpg.blood_tick)
+            mpg.blood_tick = now ? now : 1;
+        else if (now - mpg.blood_tick >= 1500u) {
+            mpg.blood_tick = now;
+            if (!mpg.blood_heal_until || (int32_t)(now - mpg.blood_heal_until) >= 0)
+                mpg.ops.hurt_player(0.015f);
+        }
+    }
+    /* Escape from Innsmouth: local extraction zone check (5 seconds uninterrupted) */
+    if (m == MP_MODE_ESCAPE && mpg_match_get("phase", 0) == 1 && !dead && !mpg.escape_extracted && mpg.match_origin_set) {
+        MpVec exit_a = mpg_anchor(1), exit_b = mpg_anchor(2);
+        int in_exit = mpg_distance(here, exit_a) < 220.0f || mpg_distance(here, exit_b) < 220.0f;
+        int loot = (mpg_pickups_taken() - mpg.escape_pickups_base) * 100;
+        if (loot < 0) loot = 0;
+        snprintf(key, sizeof key, "loot/%d", mpg.net.slot);
+        mpg_match_set(key, loot);
+        if (in_exit) {
+            if (!mpg.extract_since)
+                mpg.extract_since = now ? now : 1;
+            else if (now - mpg.extract_since >= 5000u) {
+                mpg.escape_extracted = 1;
+                snprintf(key, sizeof key, "ext/%d", mpg.net.slot);
+                mpg_match_set(key, 1);
+                mpg_flash("Extracted! Loot banked.", now);
+            }
+        } else {
+            mpg.extract_since = 0;
+        }
+    }
+    /* Host-authoritative match simulation (1 Hz) */
+    if (mpg.net.cfg.role == MP_HOST) {
+        phase = mpg_match_get("phase", 0);
+        if (phase == 0 && mpg.match_origin_set)
+            mpg_match_reset(1, now);
+        phase = mpg_match_get("phase", 0);
+        if (phase == 2) {
+            if (mpg.round_over_at && now - mpg.round_over_at >= 10000u)
+                mpg_match_reset(mpg_match_get("round", 1) + 1, now);
+        } else if (phase == 1) {
+            /* Process any newly reported player deaths */
+            for (i = 0; i < MP_MAX_PLAYERS; i++) {
+                int32_t kd;
+                int seq, atk;
+                snprintf(key, sizeof key, "kd/%d", i);
+                kd = mpg_match_get(key, 0);
+                seq = kd >> 8;
+                atk = (kd & 0xFF) - 1;
+                if (seq > mpg.host_deaths_seen[i]) {
+                    mpg.host_deaths_seen[i] = seq;
+                    mpg_match_process_death(i, atk, here, now);
+                }
+            }
+            if (!mpg.match_tick || now - mpg.match_tick >= 1000u) {
+                int tlim = mpg_time_limit(), elapsed;
+                mpg.match_tick = now ? now : 1;
+                elapsed = (int)((now - mpg.match_start) / 1000u);
+                if (tlim > 0) {
+                    rem = tlim - elapsed;
+                    if (rem < 0) rem = 0;
+                    mpg_match_set("rem", rem);
+                }
+                /* Mode-specific 1 Hz rules */
+                if (m == MP_MODE_ELIMINATION) {
+                    int alive = 0, last = -1, total_p = 0;
+                    for (i = 0; i < MP_MAX_PLAYERS; i++) {
+                        if (!mpg_slot_active(i)) continue;
+                        total_p++;
+                        snprintf(key, sizeof key, "l/%d", i);
+                        if (mpg_match_get(key, mpg_lives_limit()) > 0) { alive++; last = i; }
+                    }
+                    if (total_p >= 2 && alive <= 1)
+                        mpg_match_finish(alive == 1 ? last + 1 : 0, now);
+                } else if (m == MP_MODE_CONTAGION) {
+                    int humans = 0, total_p = 0;
+                    for (i = 0; i < MP_MAX_PLAYERS; i++) {
+                        if (!mpg_slot_active(i)) continue;
+                        total_p++;
+                        snprintf(key, sizeof key, "inf/%d", i);
+                        if (!mpg_match_get(key, 0)) humans++;
+                    }
+                    if (total_p >= 2 && humans == 0)
+                        mpg_match_finish(104, now);
+                } else if (m == MP_MODE_HUNTED) {
+                    int h = mpg_match_get("hunted", 1);
+                    if (h >= 1 && h <= MP_MAX_PLAYERS && mpg_slot_active(h - 1)) {
+                        int s;
+                        snprintf(key, sizeof key, "s/%d", h - 1);
+                        s = mpg_match_get(key, 0) + 1;
+                        mpg_match_set(key, s);
+                        if (limit > 0 && s >= limit)
+                            mpg_match_finish(h, now);
+                    }
+                } else if (m == MP_MODE_RELIC_KEEPER) {
+                    int c = mpg_match_get("relic/0", 0);
+                    MpVec center = mpg_anchor(0), pos;
+                    if (!c) {
+                        for (i = 0; i < MP_MAX_PLAYERS; i++)
+                            if (mpg_slot_active(i) && mpg_slot_pos(i, here, now, &pos) && mpg_distance(pos, center) < 200.0f) {
+                                c = i + 1;
+                                mpg_match_set("relic/0", c);
+                                break;
+                            }
+                    } else if (mpg_slot_active(c - 1)) {
+                        int s;
+                        snprintf(key, sizeof key, "s/%d", c - 1);
+                        s = mpg_match_get(key, 0) + 1;
+                        mpg_match_set(key, s);
+                        if (limit > 0 && s >= limit)
+                            mpg_match_finish(c, now);
+                    } else {
+                        mpg_match_set("relic/0", 0);
+                    }
+                } else if (m == MP_MODE_RELIC_HUNT) {
+                    MpVec base1 = mpg_anchor(1), base2 = mpg_anchor(2), pos;
+                    int r1 = mpg_match_get("relic/1", 0), r2 = mpg_match_get("relic/2", 0);
+                    for (i = 0; i < MP_MAX_PLAYERS; i++) {
+                        int tm;
+                        if (!mpg_slot_active(i) || !mpg_slot_pos(i, here, now, &pos)) continue;
+                        tm = mpg_team_of(i);
+                        if (tm == 1 && !r2 && mpg_distance(pos, base2) < 200.0f) { r2 = i + 1; mpg_match_set("relic/2", r2); }
+                        if (tm == 2 && !r1 && mpg_distance(pos, base1) < 200.0f) { r1 = i + 1; mpg_match_set("relic/1", r1); }
+                        if (r2 == i + 1 && mpg_distance(pos, base1) < 200.0f) {
+                            int ts = mpg_match_get("ts/1", 0) + 1;
+                            mpg_match_set("ts/1", ts);
+                            mpg_match_set("relic/2", 0);
+                            if (limit > 0 && ts >= limit) mpg_match_finish(101, now);
+                        }
+                        if (r1 == i + 1 && mpg_distance(pos, base2) < 200.0f) {
+                            int ts = mpg_match_get("ts/2", 0) + 1;
+                            mpg_match_set("ts/2", ts);
+                            mpg_match_set("relic/1", 0);
+                            if (limit > 0 && ts >= limit) mpg_match_finish(102, now);
+                        }
+                    }
+                } else if (m == MP_MODE_ZONES) {
+                    int z;
+                    for (z = 0; z < 3; z++) {
+                        MpVec zp = mpg_anchor(z), pos;
+                        int t1 = 0, t2 = 0, owner;
+                        for (i = 0; i < MP_MAX_PLAYERS; i++) {
+                            if (!mpg_slot_active(i) || !mpg_slot_pos(i, here, now, &pos)) continue;
+                            if (mpg_distance(pos, zp) < 250.0f) {
+                                if (mpg_team_of(i) == 1) t1++; else t2++;
+                            }
+                        }
+                        snprintf(key, sizeof key, "zone/%d", z);
+                        owner = mpg_match_get(key, 0);
+                        if (t1 > t2) { owner = 1; mpg_match_set(key, 1); }
+                        else if (t2 > t1) { owner = 2; mpg_match_set(key, 2); }
+                        if (owner == 1 || owner == 2) {
+                            int ts;
+                            snprintf(key, sizeof key, "ts/%d", owner);
+                            ts = mpg_match_get(key, 0) + 1;
+                            mpg_match_set(key, ts);
+                            if (limit > 0 && ts >= limit)
+                                mpg_match_finish(100 + owner, now);
+                        }
+                    }
+                } else if (m == MP_MODE_TRIBUTE) {
+                    int n = mpg_match_get("trib/n", 0), t;
+                    MpVec pos, tp;
+                    for (t = 0; t < n && t < 16; t++) {
+                        int victim_slot;
+                        snprintf(key, sizeof key, "tok/%d", t);
+                        if (!mpg_match_get(key, 0)) continue;
+                        snprintf(key, sizeof key, "tx/%d", t); tp.x = (float)mpg_match_get(key, 0);
+                        snprintf(key, sizeof key, "ty/%d", t); tp.y = (float)mpg_match_get(key, 0);
+                        snprintf(key, sizeof key, "tv/%d", t); victim_slot = mpg_match_get(key, 0) - 1;
+                        tp.z = here.z;
+                        for (i = 0; i < MP_MAX_PLAYERS; i++) {
+                            if (i != victim_slot && mpg_slot_active(i) && mpg_slot_pos(i, here, now, &pos) &&
+                                mpg_distance(pos, tp) < 180.0f) {
+                                int s;
+                                snprintf(key, sizeof key, "tok/%d", t); mpg_match_set(key, 0);
+                                snprintf(key, sizeof key, "s/%d", i);
+                                s = mpg_match_get(key, 0) + 1;
+                                mpg_match_set(key, s);
+                                if (limit > 0 && s >= limit)
+                                    mpg_match_finish(i + 1, now);
+                                break;
+                            }
+                        }
+                    }
+                } else if (m == MP_MODE_RAID) {
+                    int obj = mpg_match_get("raid/obj", 0), atk = 0, def = 0;
+                    MpVec op = mpg_anchor(obj + 1), pos;
+                    for (i = 0; i < MP_MAX_PLAYERS; i++) {
+                        if (!mpg_slot_active(i) || !mpg_slot_pos(i, here, now, &pos)) continue;
+                        if (mpg_distance(pos, op) < 250.0f) {
+                            if (mpg_team_of(i) == 1) atk++; else def++;
+                        }
+                    }
+                    if (atk > def)
+                        mpg.raid_hold_ms += 1000;
+                    else if (mpg.raid_hold_ms > 0)
+                        mpg.raid_hold_ms -= 500;
+                    mpg_match_set("raid/pct", mpg.raid_hold_ms >= 5000 ? 100 : mpg.raid_hold_ms / 50);
+                    if (mpg.raid_hold_ms >= 5000) {
+                        int ts = mpg_match_get("ts/1", 0) + 1;
+                        mpg_match_set("ts/1", ts);
+                        mpg.raid_hold_ms = 0;
+                        if (obj + 1 >= 3)
+                            mpg_match_finish(101, now);
+                        else
+                            mpg_match_set("raid/obj", obj + 1);
+                    }
+                } else if (m == MP_MODE_LAST_STAND) {
+                    int wave = mpg_match_get("wave", 1);
+                    if (mpg.horde_wave_spawned != wave) {
+                        if (!mpg.wave_wait_until || (int32_t)(now - mpg.wave_wait_until) >= 0) {
+                            mpg_horde_spawn(wave, here);
+                            mpg.horde_wave_spawned = wave;
+                            mpg_match_set("wave_left", mpg.horde_spawn_count);
+                        }
+                    } else if (mpg.horde_spawn_count > 0) {
+                        int alive = mpg_horde_alive(wave);
+                        int prev_left = mpg_match_get("wave_left", alive);
+                        if (alive < prev_left)
+                            mpg_match_set("wave_kills", mpg_match_get("wave_kills", 0) + (prev_left - alive));
+                        mpg_match_set("wave_left", alive);
+                        if (alive == 0) {
+                            mpg_match_set("wave", wave + 1);
+                            mpg.wave_wait_until = (now + 5000u) | 1u;
+                        }
+                    }
+                }
+                /* Time limit expiration check */
+                if (tlim > 0 && elapsed >= tlim && mpg_match_get("phase", 0) == 1) {
+                    if (m == MP_MODE_CONTAGION) {
+                        mpg_match_finish(103, now);   /* humans survived */
+                    } else if (m == MP_MODE_RAID) {
+                        mpg_match_finish(102, now);   /* defenders held */
+                    } else if (mp_mode_is_team(m)) {
+                        int s1 = mpg_match_get("ts/1", 0), s2 = mpg_match_get("ts/2", 0);
+                        mpg_match_finish(s1 > s2 ? 101 : s2 > s1 ? 102 : 0, now);
+                    } else {
+                        int best = 0, best_s = -1, tie = 0;
+                        for (i = 0; i < MP_MAX_PLAYERS; i++) {
+                            int s;
+                            if (!mpg_slot_active(i)) continue;
+                            snprintf(key, sizeof key, m == MP_MODE_ESCAPE ? "loot/%d" : "s/%d", i);
+                            s = mpg_match_get(key, 0);
+                            if (s > best_s) { best_s = s; best = i + 1; tie = 0; }
+                            else if (s == best_s) tie = 1;
+                        }
+                        mpg_match_finish(tie ? 0 : best, now);
+                    }
+                }
+            }
+        }
+    }
+    phase = mpg_match_get("phase", 1);
+    rem = mpg_match_get("rem", mpg_time_limit());
+    mpg_match_format_hud(m, phase, rem, limit);
+}
+
+/* What the screen says once the level has started: a host that doesn't answer, a flash, or the active mode HUD */
 static void mpg_show(uint32_t now)
 {
     char text[sizeof mpg.notice];
@@ -2314,7 +3144,7 @@ static void mpg_show(uint32_t now)
         mpg_notice(mpg.flash);
     } else {
         mpg.flash[0] = 0;
-        mpg_notice(NULL);
+        mpg_notice(mpg.hud[0] ? mpg.hud : NULL);
     }
 }
 
@@ -2345,14 +3175,17 @@ static void mpg_frame(uint32_t now)
                     mpg.waiting_said = now ? now : 1;
                     mpg_say("waiting at the main menu for another player to join");
                 }
-                mpg_notice("Waiting for another player to join. Don't choose anything in the menu: "
-                           "the game starts by itself.");
+                snprintf(why, sizeof why, "Waiting for another player to join (%d/%d, %s on %s). Don't choose anything in the menu: "
+                         "the game starts by itself.", mp_players(&mpg.net), MP_MAX_PLAYERS, mp_mode_name(mpg_mode()),
+                         mpg.net.cfg.level);
+                mpg_notice(why);
             } else if (mpg.net.cfg.role == MP_HOST || mpg.net.slot >= 0) {
                 mpg_menu_ready();
             } else if (mpg.net.refused) {
                 snprintf(why, sizeof why, "the host at %s refused this player: %s", mpg.net.cfg.address,
                          mpg.net.refused == REFUSE_FULL ? "the game is full" :
                          mpg.net.refused == REFUSE_BUILD ? "it has another version of the launcher or the game" :
+                         mpg.net.refused == REFUSE_MODS ? "it does not allow mods" :
                          "it plays another level");
                 mpg_give_up(why);
                 return;
@@ -2406,6 +3239,13 @@ static void mpg_frame(uint32_t now)
         }
         if (sqrtf(mine.vel.x * mine.vel.x + mine.vel.y * mine.vel.y) > MPG_RUN)
             mine.flags |= MP_RUNNING;
+        if (fabsf(mine.vel.z) > 80.0f)
+            mine.flags |= MP_JUMPING;
+        {
+            uint32_t pd = mpg.ops.rd32(player + MPG_CHAR_DEATH);
+            if (pd && (mpg.ops.rd32(pd) & 0xFF))
+                mine.flags |= MP_DEAD;
+        }
         here = 1;
     }
     /* a level that went away with the player in it: the player is in a level again once the next one is there */
@@ -2448,6 +3288,7 @@ static void mpg_frame(uint32_t now)
         mpg_world_commands_frame(now);
         mpg_friendly_fire(player, now);
         mpg_coop_enemies(now);
+        mpg_match_frame(player, mine.pos, now);
     }
     mpg_write_status(now, state != NULL);
     if (state && now - mpg.last_log >= 5000) {
