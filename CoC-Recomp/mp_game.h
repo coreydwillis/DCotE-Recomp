@@ -77,7 +77,7 @@
 #define MPG_ACTOR_RENDER_YAW 0x4Cu    /* the facing read by 0x597520 -> 0x4797F0 */
 #define MPG_BODY_HEIGHT 90.0f         /* body + 0x14 is feet.z + 90.0f (0x597D10 / 0x597BC0) */
 #define MPG_OFFNAV_PROBE_MS 1500u     /* how often an off-mesh character tries to return to a navigation mesh */
-#define MPG_FACE_STEP 0.035f         /* about 2 degrees: a smaller change of where another player looks isn't a turn */
+#define MPG_FACE_STEP 0.05f          /* about 3 degrees: a smaller change of where another player looks isn't a turn */
 #define MPG_FACE_SPEED 60.0f          /* slower than this, in units a second: the character turns where its player looks */
 #define MPG_JACK_TYPE 50              /* "Jack - Mirror Image" in 01_HOUSE's art: the host is shown as Jack */
 #define MPG_JACK_VARIANT 1
@@ -97,6 +97,7 @@
 #define MPG_CHAR_FRIENDLY 0x88u       /* Friendly (+0x38 of its CoCCharacterVariables) */
 #define MPG_ADDED_MAX 64              /* characters a level adds that co-op enemies can make a second of (#203) */
 #define MPG_ADDED_NAME 64
+#define MPG_DONOR_MAX 8               /* distinct non-player character donors captured per level (#209) */
 #define MPG_TWIN_WAIT_MS 1500u        /* a character's startup script has set whether it is an enemy by then */
 #define MPG_TWIN_GIVE_UP_MS 30000u
 #define MPG_TWIN_APART 60.0f          /* a second enemy is put this far from the first */
@@ -220,6 +221,7 @@ static const struct { uint16_t id; uint8_t shape; const char *name; uint8_t flag
     { 702, MPG_WC_NAME_NUMBER, "EnableActionNodePlayerAction", 0 }, { 711, MPG_WC_NAME_NUMBER, "EnableMovingObjectForce", 0 },
     { 713, MPG_WC_NAME_NUMBER, "PsSetVisibility", 0 },         { 720, MPG_WC_NAME_NUMBER, "SetDoorPhysicsEnabled", 0 },
     { 733, MPG_WC_NAME_NUMBER, "EnableClingTarget", 0 },
+    { 247, MPG_WC_NAME_NUMBER, "AddToInventory", 0 },          { 554, MPG_WC_NAME_TWO, "AddPlayerWeaponItem", 0 },
     { 210, MPG_WC_NAME_NUMBER, "SetGlobalInt", MPG_WC_GLOBAL },
     { 414, MPG_WC_NAME_TWO, "SetGlobalIntArrayEntry", MPG_WC_GLOBAL | MPG_WC_ENTRY },
     { 660, MPG_WC_NAME_NUMBER, "SetGlobalIntPersistent", MPG_WC_GLOBAL | MPG_WC_EVERY_LEVEL },
@@ -304,6 +306,8 @@ typedef struct {
     uint32_t gone_at;   /* 0: nothing to wait for */
     int32_t ff_id;      /* the character whose Health was raised (MPG_STANDIN_HEALTH), -1 for none (#204) */
     int off_nav;        /* target has no AI navigation mesh (e.g. underground in 01 House): placed directly */
+    float last_aim;     /* last yaw sent to TURN_TO while standing (#185) */
+    int aim_set;
 } MpRemote;
 
 typedef struct {
@@ -390,8 +394,10 @@ typedef struct {
     char status_path[512];      /* where the launcher reads how the session is going */
     uint32_t last_status;
     const char *last_state;     /* the state last written, to log changes */
-    /* multi-map character donor captured from level's AddCharacter */
+    /* multi-map character donors captured from level's AddCharacter (#209) */
     char level_char_script[260], level_char_model[MPG_MODEL_NAME];
+    struct MpDonor { char script[260], model[MPG_MODEL_NAME]; } donors[MPG_DONOR_MAX];
+    int donor_count;
     /* match mode state (protocol 11) */
     int last_attacker;
     uint32_t last_hit_at;
@@ -407,6 +413,8 @@ typedef struct {
     int raid_hold_ms;
     int escape_pickups_base;
     int escape_extracted;
+    int weapons_granted_round;
+    int coop_weapons_published;
     char hud[200];
 } MpSession;
 
@@ -507,6 +515,8 @@ static int mpg_read_session(const char *path, MpConfig *cfg, char *why, size_t w
             cfg->time_limit = atoi(v) > 0 ? atoi(v) : 0;
         else if (!strcmp(line, "lives"))
             cfg->lives = atoi(v) > 0 ? atoi(v) : 0;
+        else if (!strcmp(line, "weapon_set"))
+            cfg->weapon_set = mp_weapons_from_id(v);
     }
     fclose(f);
     remove(path);
@@ -547,6 +557,8 @@ static int mpg_begin(const MpGameOps *ops, const MpConfig *cfg)
         mpg_say("mods %s", cfg->allow_mods ? "allowed" : "off (enforced on every player)");
         mpg_say("friendly fire %s", cfg->friendly_fire ? "on: players' shots hurt each other" : "off");
         mpg_say("co-op enemies %s", cfg->coop_enemies ? "on: each enemy comes twice" : "off");
+        if (cfg->weapon_set != MP_WEAPONS_DEFAULT)
+            mpg_say("weapon set: %s", mp_weapons_name(cfg->weapon_set));
     }
     if (!mp_open(&mpg.net, cfg, mpg_log_line)) {
         mpg_say("multiplayer is off: %s", mpg.net.error);
@@ -640,6 +652,7 @@ static void mpg_new_level(void)
         mpg.remote[i].gone_at = 0;
         mpg.remote[i].ff_id = -1;
         mpg.remote[i].off_nav = 0;
+        mpg.remote[i].aim_set = 0;
     }
     mpg.hurt_ready = 0;
     mpg.added_count = 0;
@@ -666,11 +679,14 @@ static void mpg_new_level(void)
     mpg.objects_seen = 0;
     mpg.level_char_script[0] = 0;
     mpg.level_char_model[0] = 0;
+    mpg.donor_count = 0;
     mpg.match_origin_set = 0;
     mpg.horde_wave_spawned = 0;
     mpg.horde_spawn_count = 0;
     mpg.extract_since = 0;
     mpg.escape_extracted = 0;
+    mpg.weapons_granted_round = 0;
+    mpg.coop_weapons_published = 0;
     mpg.last_attacker = -1;
 }
 
@@ -833,13 +849,44 @@ static int mpg_nav_ok(uint32_t c);
 static int mpg_actor_on_nav(uint32_t c);
 static void mpg_place_offnav(uint32_t c, MpVec target, float yaw);
 
+/* Picks a captured non-player character donor for this player slot on non-01_HOUSE maps (#209).
+ * Team modes separate teams across distinct donors when 2+ donors exist. */
+static int mpg_pick_donor(int slot, const char **script_out, int *type_out, int *variant_out)
+{
+    int k, start, team;
+    if (mpg.donor_count > 0) {
+        team = mpg_team_of(slot);
+        if ((team == 1 || team == 2) && mpg.donor_count >= 2)
+            start = ((team == 2 ? mpg.donor_count / 2 : 0) + (slot / 2)) % mpg.donor_count;
+        else
+            start = (slot >= 0 ? slot : 0) % mpg.donor_count;
+        for (k = 0; k < mpg.donor_count; k++) {
+            int idx = (start + k) % mpg.donor_count;
+            if (mpg_model_kind(mpg.donors[idx].model, type_out, variant_out)) {
+                if (script_out)
+                    *script_out = mpg.donors[idx].script;
+                return 1;
+            }
+        }
+    }
+    if (mpg.level_char_model[0] && mpg_model_kind(mpg.level_char_model, type_out, variant_out)) {
+        if (script_out)
+            *script_out = mpg.level_char_script;
+        return 1;
+    }
+    return 0;
+}
+
 static void mpg_spawn(int slot, MpVec at, uint32_t now)
 {
     MpRemote *r = &mpg.remote[slot];
     char model[32], name[32];
     const char *script = mpg_startup_script(mpg.level_now);
+    int donor_type = MPG_POLICE_TYPE, donor_variant = 0, have_donor = 0;
     uint32_t c;
     r->retry = now + 3000;
+    if (strcmp(mpg.level_now, "01_HOUSE"))
+        have_donor = mpg_pick_donor(slot, &script, &donor_type, &donor_variant);
     if (!script) {
         if (!r->model_made)
             mpg_say("player %d can't be shown: %s has no character for other players yet", slot,
@@ -874,13 +921,12 @@ static void mpg_spawn(int slot, MpVec at, uint32_t now)
             else
                 mpg.ops.create_model(model, MPG_POLICE_TYPE, (team == 2 ? 2 : 0) + (slot % 2));
         } else {
-            int type = MPG_POLICE_TYPE, variant = 0;
-            if (!mpg.level_char_model[0] || !mpg_model_kind(mpg.level_char_model, &type, &variant)) {
+            if (!have_donor) {
                 mpg_say("player %d can't be shown: %s has no usable character model yet", slot, mpg.level_now);
                 r->retry = now + 3000;
                 return;
             }
-            mpg.ops.create_model(model, type, variant);
+            mpg.ops.create_model(model, donor_type, donor_variant);
         }
         r->model_made = 1;
         r->model_count = mpg.ops.rd32(MPG_MODEL_COUNT);
@@ -896,6 +942,7 @@ static void mpg_spawn(int slot, MpVec at, uint32_t now)
     c = mpg_find(r->id);
     r->tp_at = 0;
     r->off_nav = 0;
+    r->aim_set = 0;
     if (c && mpg.ops.rd32(c + MPG_CHAR_MOVER)) {
         MpVec from;
         int have_from = mpg_position(c, &from);
@@ -922,27 +969,43 @@ static void mpg_spawn(int slot, MpVec at, uint32_t now)
 
 /* Standing, or nearly: the character is told to turn to where its player looks, and the game turns it there as it
  * turns its own characters (the facing written straight away is turned back). Walking, the game turns it the way it
- * walks. */
-static void mpg_face(uint32_t c, const MpState *s)
+ * walks. Suppresses redundant TURN_TO writes while standing so the character stays still without jitter (#185). */
+static void mpg_face(MpRemote *r, uint32_t c, const MpState *s)
 {
     uint32_t actor = mpg.ops.rd32(c + MPG_CHAR_ACTOR);
     float speed = sqrtf(s->vel.x * s->vel.x + s->vel.y * s->vel.y), have, to;
     if (actor)
         actor = mpg.ops.rd32(actor);
-    if (!actor || speed > MPG_FACE_SPEED || !isfinite(s->yaw))
+    if (!actor || !isfinite(s->yaw))
         return;
+    if (speed > MPG_FACE_SPEED) {
+        r->aim_set = 0;
+        return;
+    }
     have = mpg.ops.rdf(actor + MPG_ACTOR_YAW);
     if (!isfinite(have) || have > 100.0f || have < -100.0f)
         return;
     to = mp_turn(have, s->yaw, 1.0f);   /* near the facing it has, so it turns the short way */
+    if (fabsf(to - have) < MPG_FACE_STEP) {
+        r->last_aim = s->yaw;
+        r->aim_set = 1;
+        return;
+    }
+    if (r->aim_set && fabsf(mp_turn(r->last_aim, s->yaw, 1.0f) - r->last_aim) < MPG_FACE_STEP)
+        return;
     {
         /* a turn of less than MPG_FACE_STEP isn't worth a new one: the player's view moves a little all the time */
         float aimed = mpg.ops.rdf(actor + MPG_ACTOR_TURN_TO);
-        if (isfinite(aimed) && fabsf(mp_turn(aimed, s->yaw, 1.0f) - aimed) < MPG_FACE_STEP)
+        if (isfinite(aimed) && fabsf(mp_turn(aimed, s->yaw, 1.0f) - aimed) < MPG_FACE_STEP) {
+            r->last_aim = s->yaw;
+            r->aim_set = 1;
             return;
+        }
     }
     mpg.ops.wrf(actor + MPG_ACTOR_TURN_TO, to);
     mpg.ops.wrf(actor + MPG_ACTOR_TURN, to);
+    r->last_aim = s->yaw;
+    r->aim_set = 1;
 }
 
 /* 0 when the character's navigation mesh is none or gone (#226): the game's AI would crash on it. 1 when it is there,
@@ -1047,6 +1110,7 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
                 mpg.ops.teleport(mover, mpg.ops.point);
                 if (mpg_actor_on_nav(c)) {
                     r->off_nav = 0;
+                    r->aim_set = 0;
                     r->still = target;
                     r->still_at = now;
                     mpg_say("player %d: back on navigation mesh", slot);
@@ -1057,7 +1121,7 @@ static void mpg_drive(int slot, const MpState *s, uint32_t now)
         }
         return;
     }
-    mpg_face(c, s);
+    mpg_face(r, c, s);
     speed = sqrtf(s->vel.x * s->vel.x + s->vel.y * s->vel.y);
     {
         uint32_t actor = mpg.ops.rd32(c + MPG_CHAR_ACTOR);
@@ -1914,6 +1978,11 @@ static void mpg_world_command(uint32_t id, const char *script, const char *name,
         ((mpg_world_command_flags(id) & MPG_WC_GLOBAL) && mpg_global_mine(name)) ||
         !mpg_world_command_key(id, name, a, key, sizeof key))
         return;
+    /* Story inventory grants (247) and weapon grants (554) are shared across all levels in Co-op only (#232). */
+    if (id == 247 && (mpg_mode() != MP_MODE_COOP || a <= 0))
+        return;
+    if (id == 554 && (mpg_mode() != MP_MODE_COOP || a < 0))
+        return;
     /* In 01 House, Corner_Cultist_Run.hfs re-enables SP_TOP_STEPS_01 behind the first player after the officer
      * cleared it, trapping slower players on the steps. Never share that re-block once the barrier has been opened. */
     if (mpg.steps_barrier_open && id == 357 && !strcmp(mpg.level_now, "01_HOUSE") && !strcmp(name, "SP_TOP_STEPS_01") && a != 0) {
@@ -1988,6 +2057,8 @@ static void mpg_world_commands_frame(uint32_t now)
             continue;
         name = end + 1;
         if ((flags & MPG_WC_GLOBAL) && mpg_global_mine(name))
+            continue;
+        if ((id == 247 || id == 554) && mpg_mode() != MP_MODE_COOP)
             continue;
         w = mpg_wc_find(e->key, 1);
         if (!w || w->noisy || (w->changed_at && w->value == value))
@@ -2264,10 +2335,20 @@ static void mpg_character_added(int player, const char *name, const char *script
     if (!mpg.on || mpg.adding || player || !name || !script || !model || !strncmp(name, "MpPlayer", 8) ||
         !strncmp(name, "MpHorde", 7))
         return;
-    if (!mpg.level_char_script[0] && strlen(script) < sizeof mpg.level_char_script &&
-        strlen(model) < sizeof mpg.level_char_model) {
-        snprintf(mpg.level_char_script, sizeof mpg.level_char_script, "%s", script);
-        snprintf(mpg.level_char_model, sizeof mpg.level_char_model, "%s", model);
+    if (strlen(script) < sizeof mpg.level_char_script && strlen(model) < sizeof mpg.level_char_model) {
+        int i, dup = 0;
+        if (!mpg.level_char_script[0]) {
+            snprintf(mpg.level_char_script, sizeof mpg.level_char_script, "%s", script);
+            snprintf(mpg.level_char_model, sizeof mpg.level_char_model, "%s", model);
+        }
+        for (i = 0; i < mpg.donor_count; i++)
+            if (!strcmp(mpg.donors[i].model, model))
+                dup = 1;
+        if (!dup && mpg.donor_count < MPG_DONOR_MAX) {
+            snprintf(mpg.donors[mpg.donor_count].script, sizeof mpg.donors[0].script, "%s", script);
+            snprintf(mpg.donors[mpg.donor_count].model, sizeof mpg.donors[0].model, "%s", model);
+            mpg.donor_count++;
+        }
     }
     if (!mpg_coop_on() && mpg_mode() != MP_MODE_LAST_STAND)
         return;
@@ -2735,6 +2816,75 @@ static int mpg_horde_alive(int wave)
     return alive;
 }
 
+/* Weapon set chosen by the host (synced via MP_W_MATCH "weapons", staying wire-compatible with protocol 11). */
+static int mpg_weapon_set(void)
+{
+    int v = mpg_match_get("weapons", -1);
+    if (v >= 0 && v < MP_WEAPONS_COUNT)
+        return v;
+    if (mpg.net.cfg.role == MP_HOST && mpg.net.cfg.weapon_set >= 0 && mpg.net.cfg.weapon_set < MP_WEAPONS_COUNT)
+        return mpg.net.cfg.weapon_set;
+    return MP_WEAPONS_DEFAULT;
+}
+
+static void mpg_give_weapon(const char *name, int ammo, int equip)
+{
+    int32_t args[2];
+    if (!mpg.ops.vm_call || !name || !name[0])
+        return;
+    args[0] = ammo;
+    args[1] = equip;
+    mpg.wc_applying = 1;
+    mpg.ops.vm_call(554, name, 2, args);
+    mpg.wc_applying = 0;
+}
+
+/* Grants the match's weapon loadout via VM function 554 (AddPlayerWeaponItem).
+ * On 01_HOUSE in non-Co-op modes, Level Default upgrades to Pistols so players are not unarmed (#25, #211). */
+static void mpg_grant_weapons(int set)
+{
+    int eff = set;
+    if (!mpg.ops.vm_call)
+        return;
+    if (eff == MP_WEAPONS_DEFAULT && mpg_mode() != MP_MODE_COOP && !strcmp(mpg.level_now, "01_HOUSE"))
+        eff = MP_WEAPONS_PISTOLS;
+    switch (eff) {
+    case MP_WEAPONS_PISTOLS:
+        mpg_give_weapon("coltsemi", 60, 1);
+        mpg_give_weapon("coltrevolver", 60, 0);
+        break;
+    case MP_WEAPONS_SHOTGUNS:
+        mpg_give_weapon("shotgundouble", 60, 1);
+        mpg_give_weapon("coltsemi", 30, 0);
+        break;
+    case MP_WEAPONS_RIFLES:
+        mpg_give_weapon("springfieldrifle", 40, 1);
+        mpg_give_weapon("coltsemi", 30, 0);
+        break;
+    case MP_WEAPONS_THOMPSONS:
+        mpg_give_weapon("tommygun", 240, 1);
+        mpg_give_weapon("coltsemi", 30, 0);
+        break;
+    case MP_WEAPONS_MELEE:
+        mpg_give_weapon("crowbar", 1, 1);
+        mpg_give_weapon("knife", 1, 0);
+        break;
+    case MP_WEAPONS_ALL:
+        mpg_give_weapon("crowbar", 1, 0);
+        mpg_give_weapon("knife", 1, 0);
+        mpg_give_weapon("coltsemi", 60, 0);
+        mpg_give_weapon("coltrevolver", 60, 0);
+        mpg_give_weapon("shotgundouble", 60, 0);
+        mpg_give_weapon("springfieldrifle", 40, 0);
+        mpg_give_weapon("tommygun", 240, 1);
+        mpg_give_weapon("lightninggun", 100, 0);
+        break;
+    default:
+        return;
+    }
+    mpg_say("granted weapon set: %s", mp_weapons_name(eff));
+}
+
 /* Host starts (or restarts) a match round in the shared world table. */
 static void mpg_match_reset(int round_num, uint32_t now)
 {
@@ -2748,6 +2898,7 @@ static void mpg_match_reset(int round_num, uint32_t now)
     mpg.wave_wait_until = 0;
     mpg_match_set("phase", 1);
     mpg_match_set("round", round_num);
+    mpg_match_set("weapons", mpg.net.cfg.weapon_set);
     mpg_match_set("win", 0);
     mpg_match_set("rem", mpg_time_limit());
     mpg_match_set("ts/1", 0);
@@ -2987,8 +3138,22 @@ static void mpg_match_frame(uint32_t player, MpVec here, uint32_t now)
     uint32_t death = player ? mpg.ops.rd32(player + MPG_CHAR_DEATH) : 0;
     int dead = death && (mpg.ops.rd32(death) & 0xFF);
     char key[24];
-    if (m == MP_MODE_COOP || !mpg.level_since || mpg.unloading || mpg.net.slot < 0) {
+    if (!mpg.level_since || mpg.unloading || mpg.net.slot < 0) {
         mpg.hud[0] = 0;
+        return;
+    }
+    if (m == MP_MODE_COOP) {
+        mpg.hud[0] = 0;
+        if (now - mpg.level_since >= MPG_SPAWN_MS) {
+            if (mpg.net.cfg.role == MP_HOST && !mpg.coop_weapons_published && mpg.net.cfg.weapon_set != MP_WEAPONS_DEFAULT) {
+                mpg_match_set("weapons", mpg.net.cfg.weapon_set);
+                mpg.coop_weapons_published = 1;
+            }
+            if (!dead && !mpg.weapons_granted_round && mpg_weapon_set() != MP_WEAPONS_DEFAULT) {
+                mpg.weapons_granted_round = 1;
+                mpg_grant_weapons(mpg_weapon_set());
+            }
+        }
         return;
     }
     if (!mpg.match_origin_set && mpg_placed(here)) {
@@ -3006,6 +3171,8 @@ static void mpg_match_frame(uint32_t player, MpVec here, uint32_t now)
         mpg_match_set(key, (mpg.local_deaths << 8) | (atk >= 0 ? atk + 1 : 0));
     } else if (!dead && mpg.local_dead) {
         mpg.local_dead = 0;
+        if (mpg_match_get("phase", 0) == 1)
+            mpg_grant_weapons(mpg_weapon_set());
     }
     /* Bloodthirst: drain local player health while alive in an active round unless recently dealt a hit */
     if (m == MP_MODE_BLOODTHIRST && mpg_match_get("phase", 0) == 1 && !dead && mpg.ops.hurt_player) {
@@ -3261,6 +3428,13 @@ static void mpg_match_frame(uint32_t player, MpVec here, uint32_t now)
         }
     }
     phase = mpg_match_get("phase", 1);
+    if (phase == 1 && !dead && now - mpg.level_since >= MPG_SPAWN_MS) {
+        int round_now = mpg_match_get("round", 1);
+        if (mpg.weapons_granted_round != round_now) {
+            mpg.weapons_granted_round = round_now;
+            mpg_grant_weapons(mpg_weapon_set());
+        }
+    }
     rem = mpg_match_get("rem", mpg_time_limit());
     mpg_match_format_hud(m, phase, rem, limit);
 }
