@@ -278,6 +278,56 @@ static const struct { const char *level, *global, *script; int once, bring; cons
 #define MPG_EVENT_SETTLE_MS 3000u     /* after a switch's script was run here: this long before its value is compared */
 #define MPG_ITEM_COUNT (sizeof mpg_story_items / sizeof *mpg_story_items)
 
+/* Level scripts that a level object starts in one player's game (a trigger walked into), played in every game (#231):
+ * what they do to the level (the stairs fall, a cultist is shot at a window, a guard global is set) happens for all.
+ * Played here, their steps that act on this game's own player (the player-only functions in mpg_muted: the camera,
+ * input, moves, screen effects, damage, sanity) do nothing: the player who walked into the trigger gets those.
+ * Shared as MP_W_RAN "<level>/<script>": how many times the script has run, counted in each game. A game that has run
+ * it fewer times than the world says runs it once more. Two games that set it off at once both count 1: it plays once
+ * in each. Only scripts started by a level object (0x504F50, the hook entries of every level object) are counted; the
+ * scripts they start in turn aren't followed yet. script: as RunGameScript takes it. */
+static const struct { const char *level, *script; } mpg_mirrored[] = {
+    /* the guard at the front: the policeman follows the player (Follow_Counter keeps it to once) */
+    { "01_HOUSE", "01_HOUSE/GenerateFollowEvent.hfs" },
+    /* the bedroom window: Cultist2 is shot in the head (sets Cultist2_Dead; Jack's walk to the window is muted) */
+    { "01_HOUSE", "01_HOUSE/Internal/Speed_Timer.hfs" },
+    /* under the house: the steps collapse, and a beam falls */
+    { "01_HOUSE", "01_HOUSE/Under/Collapse_Stairs.hfs" },
+    { "01_HOUSE", "01_HOUSE/Under/Collapse_Beam.hfs" },
+};
+#define MPG_MIRROR_COUNT (sizeof mpg_mirrored / sizeof *mpg_mirrored)
+#define MPG_MIRROR_HOLD_MS 1500u      /* after a mirrored script started: the world's globals wait this long, so the
+                                         script reads them as its own game did (GenerateFollowEvent's Follow_Counter) */
+#define MPG_MIRROR_GAP_MS 500u        /* the same mirrored script again at most this often */
+#define MPG_HOOK_RETURN 0x00504F7Au   /* 0x504F50 (a level object's hook runs its script) calls 0x4895A0 from here */
+
+/* The player-only script functions (the project's script survey, commands.md): the game's number, how many
+ * arguments it takes, and 1 for a float result (D_PlayerMoveExt and D_PlayerRotateExt give how long the move takes,
+ * which the script waits for), sorted by number. The numbers are the dispatcher's, as Scripts/FunctionTable.bin maps
+ * the compiled scripts' numbers to them. Left out: the ones that only read (D_SmGetSanity, D_PlayerHealthGet), and
+ * PlayerSay, which isn't one of the dispatcher's (both players are Jack: the line is heard in each game). */
+static const struct { uint16_t id; uint8_t args, real; } mpg_muted[] = {
+    { 215, 5, 0 }, { 217, 0, 0 }, { 218, 0, 0 }, { 219, 0, 0 }, { 220, 0, 0 }, { 221, 0, 0 }, { 223, 2, 0 },
+    { 224, 3, 0 }, { 249, 3, 0 }, { 250, 3, 0 }, { 251, 0, 0 }, { 254, 1, 0 }, { 263, 2, 0 }, { 321, 5, 0 },
+    { 322, 4, 0 }, { 342, 2, 0 }, { 348, 1, 0 }, { 350, 1, 0 }, { 360, 1, 0 }, { 366, 3, 0 }, { 367, 1, 0 },
+    { 368, 3, 0 }, { 370, 2, 0 }, { 371, 1, 0 }, { 396, 1, 0 }, { 397, 1, 0 }, { 398, 2, 0 }, { 406, 1, 0 },
+    { 423, 1, 0 }, { 434, 3, 1 }, { 435, 4, 1 }, { 438, 2, 0 }, { 441, 0, 0 }, { 469, 1, 0 }, { 482, 2, 0 },
+    { 487, 2, 0 }, { 489, 2, 0 }, { 496, 2, 0 }, { 498, 1, 0 }, { 506, 1, 0 }, { 507, 3, 0 }, { 544, 1, 0 },
+    { 549, 5, 0 }, { 550, 6, 0 }, { 557, 2, 0 }, { 560, 1, 0 }, { 561, 1, 0 }, { 562, 2, 0 }, { 575, 0, 0 },
+    { 580, 4, 0 }, { 581, 3, 0 }, { 582, 1, 0 }, { 583, 1, 0 }, { 584, 1, 0 }, { 585, 4, 0 }, { 595, 1, 0 },
+    { 597, 1, 0 }, { 598, 1, 0 }, { 602, 3, 0 }, { 607, 2, 0 }, { 611, 1, 0 }, { 618, 1, 0 }, { 620, 2, 0 },
+    { 628, 1, 0 }, { 632, 1, 0 }, { 635, 1, 0 }, { 643, 5, 0 }, { 644, 0, 0 }, { 645, 2, 0 }, { 646, 1, 0 },
+    { 655, 2, 0 }, { 656, 2, 0 }, { 658, 1, 0 }, { 667, 2, 0 }, { 672, 1, 0 }, { 673, 1, 0 }, { 675, 1, 0 },
+    { 678, 2, 0 }, { 679, 2, 0 }, { 680, 0, 0 }, { 682, 0, 0 }, { 683, 1, 0 }, { 685, 2, 0 }, { 687, 1, 0 },
+    { 690, 1, 0 }, { 691, 1, 0 }, { 692, 1, 0 }, { 695, 2, 0 }, { 696, 0, 0 }, { 697, 3, 0 }, { 698, 2, 0 },
+    { 706, 2, 0 }, { 712, 3, 0 }, { 719, 6, 0 }, { 723, 1, 0 }, { 728, 2, 0 }, { 729, 2, 0 }, { 731, 0, 0 },
+    { 732, 1, 0 }, { 741, 2, 0 }, { 742, 2, 0 }, { 746, 1, 0 }, { 748, 1, 0 }, { 749, 1, 0 }, { 753, 2, 0 },
+    { 758, 1, 0 }, { 759, 1, 0 }, { 760, 0, 0 }, { 765, 2, 0 }, { 766, 2, 0 }, { 768, 0, 0 }, { 769, 1, 0 },
+    { 770, 1, 0 }, { 771, 1, 0 }, { 772, 0, 0 }, { 774, 1, 0 }, { 775, 1, 0 }, { 776, 1, 0 }, { 777, 0, 0 },
+    { 778, 0, 0 }, { 779, 1, 0 }, { 780, 0, 0 }, { 781, 1, 0 }, { 783, 1, 0 },
+};
+#define MPG_MUTED_COUNT (sizeof mpg_muted / sizeof *mpg_muted)
+
 typedef struct {
     int32_t id;         /* -1: none */
     int model_made;
@@ -380,6 +430,11 @@ typedef struct {
     char ran[MPG_RAN_MAX][128]; /* the scripts this code started in this level (event scripts, gates), as the game names
                                    them: lower case, back slashes */
     int ran_count;
+    int32_t mirror_runs[MPG_MIRROR_COUNT];      /* how many times each mirrored script ran in this game, in this level */
+    uint8_t mirror_muted[MPG_MIRROR_COUNT];     /* it was last started by this code: its player-only steps do nothing */
+    uint32_t mirror_at[MPG_MIRROR_COUNT];       /* when this code last started it */
+    uint32_t mirror_hold;                       /* the world's globals wait until then (0: they don't) */
+    int mirror_starting;                        /* this code starts a mirrored script */
     int hurt_ready;                             /* the hits on this player were counted when this level began ... */
     int32_t hurt_taken[MP_MAX_PLAYERS];         /* ... and, from each other player, how many of them it has taken */
     int catchup_down;
@@ -674,6 +729,10 @@ static void mpg_new_level(void)
     mpg.wc_count = 0;
     mpg.wc_full = 0;
     mpg.ran_count = 0;
+    memset(mpg.mirror_runs, 0, sizeof mpg.mirror_runs);
+    memset(mpg.mirror_muted, 0, sizeof mpg.mirror_muted);
+    memset(mpg.mirror_at, 0, sizeof mpg.mirror_at);
+    mpg.mirror_hold = 0;
     memset(mpg.event_settle, 0, sizeof mpg.event_settle);
     memset(mpg.event_read, 0, sizeof mpg.event_read);
     mpg.objects_seen = 0;
@@ -2027,8 +2086,9 @@ static void mpg_world_commands_frame(uint32_t now)
     size_t len;
     int i, applied = 0;
     if (!mpg.ops.vm_call || !mpg.level_now[0] || !mpg.level_since || now - mpg.level_since < MPG_WC_SETUP_MS ||
-        mpg.unloading || now - mpg.last_wc < MPG_WORLD_MS)
+        mpg.unloading || now - mpg.last_wc < MPG_WORLD_MS || (mpg.mirror_hold && (int32_t)(mpg.mirror_hold - now) > 0))
         return;
+    mpg.mirror_hold = 0;
     mpg.last_wc = now;
     len = (size_t)snprintf(level, sizeof level, "%s/", mpg.level_now);
     for (i = 0; i < mpg.net.world.count && applied < MPG_WC_APPLY; i++) {
@@ -2090,6 +2150,107 @@ static void mpg_world_commands_frame(uint32_t now)
         mpg.wc_applying = 0;
         applied++;
     }
+}
+
+/* ---- level scripts that run in every game (#231) --------------------------------------------------------------- */
+
+/* the mirrored script of this level that a script name is (the game's name, any case and slashes), -1 for none */
+static int mpg_mirror_index(const char *script)
+{
+    char name[300], want[128];
+    size_t len, k, i;
+    if (!script || !script[0] || !mpg.level_now[0])
+        return -1;
+    mpg_script_name(script, name, sizeof name);
+    len = strlen(name);
+    for (i = 0; i < MPG_MIRROR_COUNT; i++) {
+        if (strcmp(mpg_mirrored[i].level, mpg.level_now))
+            continue;
+        mpg_script_name(mpg_mirrored[i].script, want, sizeof want);
+        k = strlen(want);
+        if (k <= len && !strcmp(name + len - k, want) && (k == len || name[len - k - 1] == '\\'))
+            return (int)i;
+    }
+    return -1;
+}
+
+static int mpg_mirror_key(size_t i, char *key, size_t size)
+{
+    int got = snprintf(key, size, "%s/%s", mpg_mirrored[i].level, mpg_mirrored[i].script);
+    return got > 0 && (size_t)got < size;
+}
+
+/* A level object started a script in this game (the Windows hook and DCotE Recomp, at 0x4895A0 when it is called
+ * from MPG_HOOK_RETURN): a mirrored one is counted, and shared when this game has now run it more than the world says */
+static void mpg_hook_script(const char *script, uint32_t now)
+{
+    char key[MP_KEY];
+    int32_t world = 0;
+    int i;
+    if (!mpg.on || mpg.mirror_starting || mpg.unloading || !mpg.level_since || now - mpg.level_since < MPG_WC_SETUP_MS ||
+        (i = mpg_mirror_index(script)) < 0)
+        return;
+    mpg.mirror_runs[i]++;
+    mpg.mirror_muted[i] = 0;
+    if (mpg.net.slot < 0 || !mpg_mirror_key((size_t)i, key, sizeof key))
+        return;
+    if (!mp_world_value(&mpg.net, MP_W_RAN, key, &world) || world < mpg.mirror_runs[i]) {
+        mp_world_set(&mpg.net, MP_W_RAN, key, mpg.mirror_runs[i]);
+        mpg_say("%s set off here (%ld times): played in every game", mpg_mirrored[i].script, (long)mpg.mirror_runs[i]);
+    }
+}
+
+/* the mirrored scripts that another game ran more often than this one: run here, player-only steps muted. player is 0
+ * while no script can be run here */
+static void mpg_mirror_frame(uint32_t player, uint32_t now)
+{
+    char key[MP_KEY];
+    size_t i;
+    if (!player || !mpg.level_now[0] || !mpg.level_since || now - mpg.level_since < MPG_WC_SETUP_MS || mpg.unloading)
+        return;
+    for (i = 0; i < MPG_MIRROR_COUNT; i++) {
+        int32_t world = 0;
+        if (strcmp(mpg_mirrored[i].level, mpg.level_now) || !mpg_mirror_key(i, key, sizeof key) ||
+            !mp_world_value(&mpg.net, MP_W_RAN, key, &world) || world <= mpg.mirror_runs[i] ||
+            (mpg.mirror_at[i] && now - mpg.mirror_at[i] < MPG_MIRROR_GAP_MS))
+            continue;
+        mpg.mirror_runs[i]++;
+        mpg.mirror_muted[i] = 1;
+        mpg.mirror_at[i] = now ? now : 1;
+        mpg.mirror_starting = 1;
+        if (mpg_run_script(mpg_mirrored[i].script)) {
+            mpg.mirror_hold = now + MPG_MIRROR_HOLD_MS;
+            if (!mpg.mirror_hold)
+                mpg.mirror_hold = 1;
+            mpg_say("%s was set off in another game: played here", mpg_mirrored[i].script);
+        } else
+            mpg_say("%s was set off in another game, and couldn't be started here", mpg_mirrored[i].script);
+        mpg.mirror_starting = 0;
+    }
+}
+
+/* A script function is called (the dispatcher hooks): the place of its row in mpg_muted when it is player-only and the
+ * calling script is a mirrored one this code started, -1 otherwise. The hook then takes its arguments off the stack and
+ * gives 0 (or 1.0 for a float) in place of the call. */
+static int mpg_vm_muted(uint32_t id, const char *script)
+{
+    size_t lo = 0, hi = MPG_MUTED_COUNT, i;
+    int any = 0, m;
+    for (i = 0; i < MPG_MIRROR_COUNT; i++)
+        any |= mpg.mirror_muted[i];
+    if (!mpg.on || !any || id < mpg_muted[0].id || id > mpg_muted[MPG_MUTED_COUNT - 1].id)
+        return -1;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (mpg_muted[mid].id < id)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo == MPG_MUTED_COUNT || mpg_muted[lo].id != id)
+        return -1;
+    m = mpg_mirror_index(script);
+    return m >= 0 && mpg.mirror_muted[m] ? (int)lo : -1;
 }
 
 static void mpg_lift_static(const char *name)
@@ -3592,6 +3753,7 @@ static void mpg_frame(uint32_t now)
     mpg_progress(state ? player : 0, mine.pos, now);
     if (state) {
         mpg_events_frame(player, now);
+        mpg_mirror_frame(player, now);
         mpg_world_commands_frame(now);
         mpg_friendly_fire(player, now);
         mpg_coop_enemies(now);

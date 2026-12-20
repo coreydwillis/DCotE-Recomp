@@ -373,11 +373,49 @@ static uint32_t mp_vm_arg(uint32_t ctx, int n, int i, int type)
 
 // 0x608BC0 (number, script context): the script functions' dispatcher. The ones that set an object's state are shared
 // in every player's game (#230, mpg_world_command).
+/* the dispatcher's hook did the call itself (a muted one, #231): the patch returns */
+static _Thread_local int mp_handled;
+int coc_mp_handled(void) { return mp_handled; }
+
+/* a player-only call of a mirrored script (#231): its arguments come off the stack and are freed, as the function
+   would have, and the result is a new value of 0 (1.0 for a float); the dispatcher returns it (cdecl: the caller takes
+   the arguments off) */
+static void mp_vm_mute(CPU *c, uint32_t ctx, int row)
+{
+    uint32_t count = rd32(ctx + 0x8Cu), k, result;
+    float one = 1.0f;
+    for (k = 0; k < mpg_muted[row].args && count > 0 && count <= 32; k++) {
+        uint32_t value = rd32(ctx + 0xCu + 4u * (count - 1));
+        count--;
+        wr32(ctx + 0x8Cu, count);
+        if (value) call_this(0x005AE0F0u, 0x008AA554u, 1, &value);
+    }
+    result = call_this(0x005AE060u, 0x008AA554u, 0, NULL);
+    if (result) {
+        uint32_t bits;
+        memcpy(&bits, &one, 4);
+        wr8(result, mpg_muted[row].real ? 1 : 2);
+        wr32(result + 1, mpg_muted[row].real ? bits : 0);
+    }
+    c->eax = result;
+    c->esp += 4;
+    mp_handled = 1;
+}
+
 void I_coc_vm_dispatch(CPU *c)
 {
     char name[MP_KEY], script[260];
     uint32_t id = (uint32_t)ARG(0), ctx = (uint32_t)ARG(1), text, a, b, so;
-    int shape, n;
+    int shape, n, row;
+    mp_handled = 0;
+    if (mpg.on && ctx) {
+        so = rd32(ctx + 0xBCu);
+        row = mpg_vm_muted(id, so && mp_guest_string(so, script, sizeof script) ? script : NULL);
+        if (row >= 0) {
+            mp_vm_mute(c, ctx, row);
+            return;
+        }
+    }
     if (!mpg.on || mpg.wc_applying || !ctx || !(shape = mpg_world_command_shape(id)))
         return;
     n = shape == MPG_WC_NAME_TWO ? 3 : 2;
@@ -389,6 +427,16 @@ void I_coc_vm_dispatch(CPU *c)
     so = rd32(ctx + 0xBCu);
     mpg_world_command(id, so && mp_guest_string(so, script, sizeof script) ? script : NULL, name, (int32_t)rd32(a + 1),
                       (int32_t)rd32(b + 1), now_ms());
+}
+
+/* 0x4895A0: the game starts a level script (thiscall (path)); one a level object starts (0x504F50, a trigger walked
+   into) may be played in every game (#231) */
+void I_coc_game_script(CPU *c)
+{
+    char path[260];
+    uint32_t text = (uint32_t)ARG(0);
+    if (mpg.on && rd32(c->esp) == MPG_HOOK_RETURN && text && mp_guest_string(text, path, sizeof path))
+        mpg_hook_script(path, now_ms());
 }
 
 void coc_mp_frame(void)
