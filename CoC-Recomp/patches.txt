@@ -68,8 +68,11 @@
 # 0x5c9b20 (push ebx): the registry's AddCharacter (player, name, script, model); co-op enemies keep what a level adds
 5c9b20 { extern void I_coc_add_character(CPU *); I_coc_add_character(c); } PUSHL(R_ebx);
 # 0x608bc0 (push esi): the script functions' dispatcher (number, script context); in a multiplayer session what level
-# scripts set to objects is shared (#230)
-608bc0 { extern void I_coc_vm_dispatch(CPU *); I_coc_vm_dispatch(c); } PUSHL(R_esi);
+# scripts set to objects is shared (#230), and a mirrored script's player-only calls do nothing (#231)
+608bc0 { extern void I_coc_vm_dispatch(CPU *); extern int coc_mp_handled(void); I_coc_vm_dispatch(c); if (coc_mp_handled()) return; } PUSHL(R_esi);
+# 0x4895a0 (mov eax, [esp+4]): the game starts a level script (path); in a multiplayer session one that a level object
+# starts may be played in every game (#231)
+4895a0 { extern void I_coc_game_script(CPU *); I_coc_game_script(c); } R_eax = (uint32_t)(rd32((uint32_t)(R_esp + 0x4u)));
 # 0x4b4c80 (push ecx: the end of a loading screen)
 4b4c80 { extern void I_coc_loading_done(CPU *); I_coc_loading_done(c); } PUSHL(R_ecx);
 # 0x4b7633 (call 0x4b6500): the loading screen is drawn (renderer, time, page, saving); no saving icon while the player reads

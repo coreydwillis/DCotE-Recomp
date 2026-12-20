@@ -38,7 +38,7 @@ typedef int mp_socket;
 #define MP_NO_SOCKET (-1)
 #endif
 
-#define MP_VERSION 11
+#define MP_VERSION 12
 #define MP_PORT 39741
 #define MP_MAX_PLAYERS 8
 #define MP_NAME 24
@@ -174,8 +174,10 @@ enum { MP_W_DEAD = 1, MP_W_DOOR = 2, MP_W_INT = 3, MP_W_FLOAT = 4,
        MP_W_CMD = 12 /* "<level>/<function>/<object>": what a level script last set an object to with one of the game's
                         script functions (#230), such as a barrier, a trigger or a ladder; its value the function's
                         number arguments (protocol 10) */,
-       MP_W_MATCH = 13 /* match rules, scores, lives, waves, relics, zones, tributes and extraction state (protocol 11) */ };
-#define MP_W_LAST MP_W_MATCH
+       MP_W_MATCH = 13 /* match rules, scores, lives, waves, relics, zones, tributes and extraction state (protocol 11) */,
+       MP_W_RAN = 14 /* "<level>/<script>": how many times a level script that every game plays was set off, counted in
+                        each game (#231, protocol 12) */ };
+#define MP_W_LAST MP_W_RAN
 
 typedef struct {
     uint8_t type;
