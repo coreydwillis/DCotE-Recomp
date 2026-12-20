@@ -69,6 +69,9 @@ typedef int mp_socket;
 #define MP_LINK_ID 16
 #define MP_REGISTER_MS 5000u  /* PsyNet: the host registers its room this often; the directory forgets it after 30 s */
 #define MP_LINK_MS 30000u     /* PsyNet: a route silent this long is forgotten */
+#define MP_PENDING_MS 5000u   /* PsyNet, the host's: a route with no sealed datagram from its player yet is forgotten
+                               * this soon, and gives way first when every route is taken: anyone can ask for a route
+                               * in a public room, and asking alone mustn't fill the room */
 #define MP_SEAL_EXTRA (hydro_secretbox_HEADERBYTES + 8)
 
 enum { MP_HOST = 1, MP_JOIN = 2 };
@@ -273,6 +276,9 @@ typedef struct {
     uint8_t answer[hydro_kx_N_PACKET1BYTES];  /* the joining player's half of the exchange, sent until the host answers */
     uint64_t sent, highest, window;           /* the last number sealed; the highest opened and the 64 before it */
     uint32_t heard, last_sent;
+    uint32_t born;                            /* the host's: when the route was asked for; a joining player's: when
+                                               * the host's key came */
+    int opened;                               /* the host's: a sealed datagram from the player has opened */
     int unopened;                             /* a joining player: sealed datagrams that didn't open before any did */
 } MpLink;
 
@@ -720,22 +726,25 @@ static void mp_psynet_input(MpNet *n, const uint8_t *p, size_t k, uint32_t now)
         }
     if (n->cfg.role == MP_HOST && kind == 'Q' && !k) {
         if (!l) {
-            int oldest = -1;
+            int pending = -1;
+            /* a free place, else the oldest route whose player never sent a sealed datagram */
             for (i = 0; i < MP_LINKS && n->links[i].used; i++)
-                if (oldest < 0 || now - n->links[i].heard > now - n->links[oldest].heard)
-                    oldest = i;
+                if (!n->links[i].opened && (pending < 0 || now - n->links[i].born > now - n->links[pending].born))
+                    pending = i;
             if (i == MP_LINKS) {
-                if (now - n->links[oldest].heard < MP_LINK_MS)
-                    return;   /* every route is in use */
-                i = oldest;
+                if (pending < 0)
+                    return;   /* every route has a player */
+                i = pending;
             }
             l = &n->links[i];
             memset(l, 0, sizeof *l);
             l->used = 1;
+            l->born = now;
             memcpy(l->id, id, MP_LINK_ID);
             hydro_kx_keygen(&l->host_key);
         }
-        l->heard = now;
+        if (!l->opened)
+            l->heard = now;
         mp_route(n, (int)(l - n->links), 'K', l->host_key.pk, sizeof l->host_key.pk);
         return;
     }
@@ -747,6 +756,7 @@ static void mp_psynet_input(MpNet *n, const uint8_t *p, size_t k, uint32_t now)
             if (hydro_kx_n_1(&l->keys, l->answer, NULL, data) != 0)
                 return;
             l->ready = 1;
+            l->born = now;
             n->room_missing = 0;
             mp_say(n, "reached room %s through the PsyNet relay", n->cfg.room);
         }
@@ -757,11 +767,13 @@ static void mp_psynet_input(MpNet *n, const uint8_t *p, size_t k, uint32_t now)
                 return;
             l->ready = 1;
         }
-        l->heard = now;
+        if (!l->opened)
+            l->heard = now;
         mp_link_send(n, i, 'P', NULL, 0);
     } else if (kind == 'D' && (len = mp_unseal(l, data, k, plain, sizeof plain)) > 0) {
         struct sockaddr_in from = mp_link_addr(i);
         l->heard = now;
+        l->opened = 1;
         if (plain[0] == 'G')
             mp_receive(n, plain + 1, (int)len - 1, &from, now);
     } else if (kind == 'D' && n->cfg.role == MP_JOIN && !l->heard && ++l->unopened == 3) {
@@ -790,9 +802,19 @@ static void mp_psynet_update(MpNet *n, uint32_t now)
             }
         }
         for (i = 0; i < MP_LINKS; i++)
-            if (n->links[i].used && now - n->links[i].heard > MP_LINK_MS)
+            if (n->links[i].used && (now - n->links[i].heard > MP_LINK_MS ||
+                                     (!n->links[i].opened && now - n->links[i].born > MP_PENDING_MS)))
                 n->links[i].used = 0;
         return;
+    }
+    if (n->links[0].ready && (n->links[0].heard ? now - n->links[0].heard > MP_LINK_MS
+                                                : now - n->links[0].born > MP_PENDING_MS)) {
+        /* the host has forgotten this route (it went quiet, or the key exchange never finished in time): a new one */
+        mp_say(n, "the route to room %s went quiet: asking for a new one", n->cfg.room);
+        memset(&n->links[0], 0, sizeof n->links[0]);
+        n->links[0].used = 1;
+        hydro_random_buf(n->links[0].id, MP_LINK_ID);
+        n->last_ask = 0;
     }
     if (!n->links[0].ready) {
         if (!n->last_ask || now - n->last_ask >= MP_JOIN_MS) {
