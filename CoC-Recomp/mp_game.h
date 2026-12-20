@@ -3697,6 +3697,12 @@ static void mpg_frame(uint32_t now)
                 snprintf(why, sizeof why, "Joining the host %s. Don't choose anything in the menu: the game starts "
                          "by itself.", mpg_host_text());
                 mpg_notice(why);
+            } else if (mpg.net.psynet && !strncmp(mpg.net.error, "PsyNet: ", 8) &&
+                       strcmp(mpg.net.error, "PsyNet: UNSUPPORTED_GAME")) {
+                /* the server refused outright (RATE_LIMIT, INVALID_ROOM, ERROR...): say so, not "no answer" */
+                snprintf(why, sizeof why, "the PsyNet server refused to join room %s: %s", mpg.net.cfg.room, mpg.net.error + 8);
+                mpg_give_up(why);
+                return;
             } else if (mpg.net.psynet) {
                 snprintf(why, sizeof why, "no answer from room %s in %u seconds: %s", mpg.net.cfg.room, MPG_GIVE_UP_MS / 1000u,
                          !strcmp(mpg.net.error, "PsyNet: UNSUPPORTED_GAME") ? "the PsyNet server doesn't take DCotE games" :
