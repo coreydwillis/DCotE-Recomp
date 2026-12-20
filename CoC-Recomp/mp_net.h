@@ -69,7 +69,7 @@ typedef int mp_socket;
 #define MP_LINK_ID 16
 #define MP_REGISTER_MS 5000u  /* PsyNet: the host registers its room this often; the directory forgets it after 30 s */
 #define MP_LINK_MS 30000u     /* PsyNet: a route silent this long is forgotten */
-#define MP_PENDING_MS 5000u   /* PsyNet, the host's: a route with no sealed datagram from its player yet is forgotten
+#define MP_PENDING_MS 5000u   /* PsyNet, the host's: a route that no player has joined through is forgotten
                                * this soon, and gives way first when every route is taken: anyone can ask for a route
                                * in a public room, and asking alone mustn't fill the room */
 #define MP_SEAL_EXTRA (hydro_secretbox_HEADERBYTES + 8)
@@ -278,7 +278,7 @@ typedef struct {
     uint32_t heard, last_sent;
     uint32_t born;                            /* the host's: when the route was asked for; a joining player's: when
                                                * the host's key came */
-    int opened;                               /* the host's: a sealed datagram from the player has opened */
+    int opened;                               /* the host's: a player has joined through it */
     int unopened;                             /* a joining player: sealed datagrams that didn't open before any did */
 } MpLink;
 
@@ -552,6 +552,16 @@ static int mp_link_of(const struct sockaddr_in *a)
     return a->sin_port == 0 && v >= 1 && v <= MP_LINKS ? (int)v - 1 : -1;
 }
 
+/* the host's: whether a player has joined through route i (a finished key exchange alone doesn't count) */
+static int mp_link_has_player(const MpNet *n, int i)
+{
+    int p;
+    for (p = 1; p < MP_MAX_PLAYERS; p++)
+        if (n->peers[p].used && mp_link_of(&n->peers[p].addr) == i)
+            return 1;
+    return 0;
+}
+
 static void mp_route(MpNet *n, int i, char kind, const uint8_t *data, size_t k)
 {
     uint8_t p[1400];
@@ -678,7 +688,11 @@ static void mp_directory_said(MpNet *n, const char *text, uint32_t now)
         if (!n->registered)
             mp_say(n, "the PsyNet directory has room %s%s", n->cfg.room, n->cfg.listed ? ", in the public list" : "");
         n->registered = 1;
-    } else if (!strcmp(cmd, "TAKEN") && n->cfg.role == MP_HOST && n->room_tries < 8) {
+    } else if (!strcmp(cmd, "TAKEN") && n->cfg.role == MP_HOST && n->room_tries >= 8) {
+        if (strcmp(n->error, "PsyNet: TAKEN"))
+            mp_say(n, "no free room code on the PsyNet directory after %d tries: Host again for a new code", n->room_tries);
+        snprintf(n->error, sizeof n->error, "PsyNet: TAKEN");
+    } else if (!strcmp(cmd, "TAKEN") && n->cfg.role == MP_HOST) {
         char longer[MP_ROOM + 1];
         size_t base = strlen(n->room_base);
         /* another game has this code: the launcher's code with a number after it */
@@ -773,7 +787,6 @@ static void mp_psynet_input(MpNet *n, const uint8_t *p, size_t k, uint32_t now)
     } else if (kind == 'D' && (len = mp_unseal(l, data, k, plain, sizeof plain)) > 0) {
         struct sockaddr_in from = mp_link_addr(i);
         l->heard = now;
-        l->opened = 1;
         if (plain[0] == 'G')
             mp_receive(n, plain + 1, (int)len - 1, &from, now);
     } else if (kind == 'D' && n->cfg.role == MP_JOIN && !l->heard && ++l->unopened == 3) {
@@ -791,7 +804,7 @@ static void mp_psynet_update(MpNet *n, uint32_t now)
 {
     int i;
     if (n->cfg.role == MP_HOST) {
-        if (!n->last_register || now - n->last_register >= MP_REGISTER_MS) {
+        if (strcmp(n->error, "PsyNet: TAKEN") && (!n->last_register || now - n->last_register >= MP_REGISTER_MS)) {
             n->last_register = now ? now : 1;
             mp_register(n);
             if (!n->registered && n->registers_sent == 3) {
@@ -801,6 +814,8 @@ static void mp_psynet_update(MpNet *n, uint32_t now)
                           "psynet-server 2.0), or UDP to it is blocked", where);
             }
         }
+        for (i = 0; i < MP_LINKS; i++)
+            n->links[i].opened = n->links[i].used && mp_link_has_player(n, i);
         for (i = 0; i < MP_LINKS; i++)
             if (n->links[i].used && (now - n->links[i].heard > MP_LINK_MS ||
                                      (!n->links[i].opened && now - n->links[i].born > MP_PENDING_MS)))
