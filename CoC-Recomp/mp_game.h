@@ -572,6 +572,14 @@ static int mpg_read_session(const char *path, MpConfig *cfg, char *why, size_t w
             cfg->lives = atoi(v) > 0 ? atoi(v) : 0;
         else if (!strcmp(line, "weapon_set"))
             cfg->weapon_set = mp_weapons_from_id(v);
+        else if (!strcmp(line, "relay"))
+            snprintf(cfg->relay, sizeof cfg->relay, "%s", v);
+        else if (!strcmp(line, "room"))
+            snprintf(cfg->room, sizeof cfg->room, "%s", v);
+        else if (!strcmp(line, "listed"))
+            cfg->listed = atoi(v) == 1;
+        else if (!strcmp(line, "server_name"))
+            snprintf(cfg->server_name, sizeof cfg->server_name, "%s", v);
     }
     fclose(f);
     remove(path);
@@ -582,8 +590,10 @@ static int mpg_read_session(const char *path, MpConfig *cfg, char *why, size_t w
         snprintf(why, why_size, "the session file is from an earlier start");
     else if (!cfg->role)
         snprintf(why, why_size, "the session file has no role");
-    else if (cfg->role == MP_JOIN && !cfg->address[0])
-        snprintf(why, why_size, "the session file has no address to join");
+    else if (cfg->role == MP_JOIN && !cfg->address[0] && !(cfg->room[0] && cfg->relay[0]))
+        snprintf(why, why_size, "the session file has no address or room code to join");
+    else if (cfg->room[0] && !cfg->relay[0])
+        snprintf(why, why_size, "the session file has a room code but no PsyNet server");
     else if (cfg->port < 1024 || cfg->port > 65535)
         snprintf(why, why_size, "the session file has a port outside 1024 to 65535");
     else if (!cfg->level[0])
@@ -660,6 +670,17 @@ static void mpg_give_up(const char *why)
     snprintf(text, sizeof text, "Multiplayer: %s.\n\nThe game closes now. Start it again from the launcher's Multiplayer page.", why);
     if (mpg.ops.fail)
         mpg.ops.fail(text);
+}
+
+/* the host as the player knows it: "at <address>", or "in room <code>" through PsyNet (#244) */
+static const char *mpg_host_text(void)
+{
+    static char text[MP_ROOM + 80];
+    if (mpg.net.psynet)
+        snprintf(text, sizeof text, "in room %s", mpg.net.cfg.room);
+    else
+        snprintf(text, sizeof text, "at %s", mpg.net.cfg.address);
+    return text;
 }
 
 /* The main menu is set up: go to the level instead of waiting there. */
@@ -1726,6 +1747,20 @@ static void mpg_write_status(uint32_t now, int in_level)
         return;
     fprintf(f, "state=%s\nrole=%s\nslot=%d\nplayers=%d\nmode=%s\n", state, mpg.net.cfg.role == MP_HOST ? "host" : "join",
             mpg.net.slot, mp_players(&mpg.net), mp_mode_id(mpg_mode()));
+    if (mpg.net.psynet) {
+        /* the room code can change when the directory had it already; the launcher shows this one */
+        fprintf(f, "room=%s\n", mpg.net.cfg.room);
+        if (mpg.net.cfg.role == MP_HOST)
+            fprintf(f, "directory=%s\n", mpg.net.registered ? "registered" :
+                    !strcmp(mpg.net.error, "PsyNet: UNSUPPORTED_GAME") ? "unsupported" : mpg.net.error[0] ? "refused" :
+                    mpg.net.registers_sent >= 3 ? "no answer" : "registering");
+        else if (!strcmp(mpg.net.error, "PsyNet: UNSUPPORTED_GAME"))
+            fprintf(f, "directory=unsupported\n");
+        else if (mpg.net.room_other_game)
+            fprintf(f, "directory=other game\n");
+        else if (mpg.net.room_missing)
+            fprintf(f, "directory=no room\n");
+    }
     if (mpg.net.refused)
         fprintf(f, "reason=%s\n", mpg.net.refused == REFUSE_FULL ? "full" :
                 mpg.net.refused == REFUSE_BUILD ? "version" :
@@ -3643,14 +3678,15 @@ static void mpg_frame(uint32_t now)
                     mpg.waiting_said = now ? now : 1;
                     mpg_say("waiting at the main menu for another player to join");
                 }
-                snprintf(why, sizeof why, "Waiting for another player to join (%d/%d, %s on %s). Don't choose anything in the menu: "
-                         "the game starts by itself.", mp_players(&mpg.net), MP_MAX_PLAYERS, mp_mode_name(mpg_mode()),
-                         mpg.net.cfg.level);
+                snprintf(why, sizeof why, "Waiting for another player to join (%d/%d, %s on %s%s%s). Don't choose anything "
+                         "in the menu: the game starts by itself.", mp_players(&mpg.net), MP_MAX_PLAYERS,
+                         mp_mode_name(mpg_mode()), mpg.net.cfg.level, mpg.net.psynet ? ", room " : "",
+                         mpg.net.psynet ? mpg.net.cfg.room : "");
                 mpg_notice(why);
             } else if (mpg.net.cfg.role == MP_HOST || mpg.net.slot >= 0) {
                 mpg_menu_ready();
             } else if (mpg.net.refused) {
-                snprintf(why, sizeof why, "the host at %s refused this player: %s", mpg.net.cfg.address,
+                snprintf(why, sizeof why, "the host %s refused this player: %s", mpg_host_text(),
                          mpg.net.refused == REFUSE_FULL ? "the game is full" :
                          mpg.net.refused == REFUSE_BUILD ? "it has another version of the launcher or the game" :
                          mpg.net.refused == REFUSE_MODS ? "it does not allow mods" :
@@ -3658,9 +3694,23 @@ static void mpg_frame(uint32_t now)
                 mpg_give_up(why);
                 return;
             } else if (now - mpg.menu_since < MPG_GIVE_UP_MS) {
-                snprintf(why, sizeof why, "Joining the host at %s. Don't choose anything in the menu: the game starts "
-                         "by itself.", mpg.net.cfg.address);
+                snprintf(why, sizeof why, "Joining the host %s. Don't choose anything in the menu: the game starts "
+                         "by itself.", mpg_host_text());
                 mpg_notice(why);
+            } else if (mpg.net.psynet && !strncmp(mpg.net.error, "PsyNet: ", 8) &&
+                       strcmp(mpg.net.error, "PsyNet: UNSUPPORTED_GAME")) {
+                /* the server refused outright (RATE_LIMIT, INVALID_ROOM, ERROR...): say so, not "no answer" */
+                snprintf(why, sizeof why, "the PsyNet server refused to join room %s: %s", mpg.net.cfg.room, mpg.net.error + 8);
+                mpg_give_up(why);
+                return;
+            } else if (mpg.net.psynet) {
+                snprintf(why, sizeof why, "no answer from room %s in %u seconds: %s", mpg.net.cfg.room, MPG_GIVE_UP_MS / 1000u,
+                         !strcmp(mpg.net.error, "PsyNet: UNSUPPORTED_GAME") ? "the PsyNet server doesn't take DCotE games" :
+                         mpg.net.room_other_game ? "that code is another game's room. Check the code with the host" :
+                         mpg.net.room_missing ? "the PsyNet server has no room with that code. Check the code, and that the "
+                         "host's game is running" : "the host's game doesn't answer through the PsyNet server");
+                mpg_give_up(why);
+                return;
             } else {
                 snprintf(why, sizeof why, "no answer from the host at %s in %u seconds. Check that the host's game is "
                          "running, that the address is right, and that the host's firewall lets the game use UDP port %d",
