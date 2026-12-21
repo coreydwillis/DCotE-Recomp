@@ -182,7 +182,7 @@ The app in the release has no game code. A developer build (`CoC-Recomp/gen`, `C
 
 This section is for developers. A player does not build the app and does not need these tools.
 
-The repository does not contain the third-party sources. The build does not download them, with one exception: the CMake build of NRD downloads ShaderMake, MathLib and sse2neon.
+The repository does not contain the third-party sources, with one exception: `CoC-Recomp/hydrogen/` is libhydrogen (ISC license), which multiplayer uses to encrypt games through the PsyNet relay. It is the same copy as in the DCotE launcher's `src/multiplayer/hydrogen/`. The build does not download the other sources, with one exception: the CMake build of NRD downloads ShaderMake, MathLib and sse2neon.
 
 ### Tools
 

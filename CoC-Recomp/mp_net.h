@@ -19,6 +19,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -38,6 +39,15 @@ typedef int mp_socket;
 #define MP_NO_SOCKET (-1)
 #endif
 
+/* libhydrogen, for PsyNet's encrypted relay (#244): the same library and version as psycoopdx's PsyNet 2 */
+#ifdef _MSC_VER
+#pragma warning(push, 0)
+#endif
+#include "hydrogen/hydrogen.c"
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
 #define MP_VERSION 12
 #define MP_PORT 39741
 #define MP_MAX_PLAYERS 8
@@ -52,6 +62,17 @@ typedef int mp_socket;
 #define MP_AHEAD_MS 200u     /* past the newest state, a moving player goes on in its direction this long at most */
 #define MP_STILL_SPEED 5.0f  /* slower than this, in units a second: standing, and not moved on past its newest state */
 #define MP_LAG_MS 2000u      /* the other computer's clock is measured again from the datagrams of this long */
+#define MP_ROOM 32            /* PsyNet: the longest room code */
+#define MP_GAME "dcote"       /* PsyNet: this game's ID on psynet-server */
+#define MP_RELAY_PORT 27779
+#define MP_LINKS 16           /* PsyNet: routes a host keeps (more players than places, for rejoins) */
+#define MP_LINK_ID 16
+#define MP_REGISTER_MS 5000u  /* PsyNet: the host registers its room this often; the directory forgets it after 30 s */
+#define MP_LINK_MS 30000u     /* PsyNet: a route silent this long is forgotten */
+#define MP_PENDING_MS 5000u   /* PsyNet, the host's: a route that no player has joined through is forgotten
+                               * this soon, and gives way first when every route is taken: anyone can ask for a route
+                               * in a public room, and asking alone mustn't fill the room */
+#define MP_SEAL_EXTRA (hydro_secretbox_HEADERBYTES + 8)
 
 enum { MP_HOST = 1, MP_JOIN = 2 };
 /* PING is the launcher asking whether a host is there before it starts the game (with session 0, from any address);
@@ -239,7 +260,27 @@ typedef struct {
     int time_limit;           /* the host's: seconds, 0 for the mode's default */
     int lives;                /* the host's: for Elimination, 0 for default (3) */
     int weapon_set;           /* the host's: MP_WEAPONS_* */
+    char relay[64];           /* PsyNet (#244): the directory and relay server, "host:port"; empty to play by address */
+    char room[MP_ROOM + 1];   /* PsyNet: the room code that the host registers and a joining player asks for */
+    int listed;               /* PsyNet, the host's: 1 to show the room in the public list */
+    char server_name[49];     /* PsyNet, the host's: the room's name in the public list; empty for "<name>'s game" */
 } MpConfig;
+
+/* PsyNet (#244): one encrypted route through the relay to one other game, which mp_send and mp_update see as an address
+ * 0.0.0.<place + 1>, port 0. The host has one for each player that asked; a joining player one, to the host. */
+typedef struct {
+    int used, ready;
+    uint8_t id[MP_LINK_ID];                   /* the route's number, made by the joining player */
+    hydro_kx_keypair host_key;                /* the host's key for this route */
+    hydro_kx_session_keypair keys;            /* each way's key, from the key exchange */
+    uint8_t answer[hydro_kx_N_PACKET1BYTES];  /* the joining player's half of the exchange, sent until the host answers */
+    uint64_t sent, highest, window;           /* the last number sealed; the highest opened and the 64 before it */
+    uint32_t heard, last_sent;
+    uint32_t born;                            /* the host's: when the route was asked for; a joining player's: when
+                                               * the host's key came */
+    int opened;                               /* the host's: a player has joined through it */
+    int unopened;                             /* a joining player: sealed datagrams that didn't open before any did */
+} MpLink;
 
 typedef struct {
     MpConfig cfg;
@@ -267,6 +308,15 @@ typedef struct {
     MpWorld mine;             /* a player: its own changes the host hasn't put in this copy yet */
     uint32_t mine_acked, mine_sent, mine_sent_from;
     int world_full;           /* the table was full once: logged */
+    int psynet;               /* 1 when the game goes through the PsyNet relay (cfg.relay and cfg.room are set) */
+    struct sockaddr_in relay; /* PsyNet: the directory and relay */
+    MpLink links[MP_LINKS];   /* PsyNet: the routes; a joining player uses only the first */
+    uint32_t last_register, registers_sent, last_ask;
+    int registered;           /* PsyNet, the host: 1 once the directory took the room */
+    int room_missing;         /* PsyNet, a joining player: the directory doesn't have the room */
+    int room_other_game;      /* PsyNet, a joining player: the room answers, but it is another game's */
+    int room_tries;           /* PsyNet, the host: room codes tried after the directory said one was taken */
+    char room_base[MP_ROOM + 1];   /* PsyNet, the host: the room code the launcher chose */
 } MpNet;
 
 /* ---- logging --------------------------------------------------------------------------------- */
@@ -436,14 +486,17 @@ static int mp_resolve(const char *name, int port, struct sockaddr_in *out)
 static void mp_addr_text(const struct sockaddr_in *a, char *out, size_t size)
 {
     uint32_t v = ntohl(a->sin_addr.s_addr);
-    snprintf(out, size, "%u.%u.%u.%u:%u", v >> 24, v >> 16 & 255, v >> 8 & 255, v & 255, ntohs(a->sin_port));
+    if (!a->sin_port && v >= 1 && v <= MP_LINKS)
+        snprintf(out, size, "PsyNet route %u", v);   /* mp_link_addr */
+    else
+        snprintf(out, size, "%u.%u.%u.%u:%u", v >> 24, v >> 16 & 255, v >> 8 & 255, v & 255, ntohs(a->sin_port));
 }
 
 static void mp_say(MpNet *n, const char *format, ...);
 static int mp_players(const MpNet *n);
 
 /* A failed send is logged once, until sends go again: that is often the whole story (no route, a blocked network). */
-static void mp_send(MpNet *n, const uint8_t *data, size_t k, const struct sockaddr_in *to)
+static void mp_send_raw(MpNet *n, const uint8_t *data, size_t k, const struct sockaddr_in *to)
 {
     char where[32];
 #ifdef _WIN32
@@ -467,6 +520,341 @@ static void mp_send(MpNet *n, const uint8_t *data, size_t k, const struct sockad
         mp_say(n, "can't send to %s: %s", where, strerror(e));
 #endif
     n->send_error = e;
+}
+
+/* ---- PsyNet: room codes through the directory and its encrypted relay (#244) ------------------------------------
+ * psynet-server (github.com/coreydwillis/psynet-server, docs/protocol.md), the server psycoopdx uses too, which keeps
+ * each game's rooms apart: the host's game registers its room with the directory every 5 seconds
+ * ("PSYRELAY1|REGISTER3|...|dcote|<protocol>"), and a joining game reaches it by room code through the relay, which
+ * passes "PSY2" datagrams by room and route number and never looks inside them:
+ *   "PSY2", a kind, the code's length, the code, a 16-byte route number, then the rest.
+ * Kinds: Q a joining player asks (nothing more), K the host answers with its key for this route, R the joining
+ * player's half of the key exchange (libhydrogen's N pattern), D sealed data either way. Sealed: an 8-byte number,
+ * then libhydrogen's secretbox of a kind byte and the data with that number; G is a game datagram, P a keepalive.
+ * Numbers that were opened already, or older than the 64 before the highest, are dropped. The relay forwards only from
+ * the host's own address to routes it has seen asked, and only to the host otherwise. */
+static const char mp_seal_context[hydro_secretbox_CONTEXTBYTES + 1] = "DCoTEnet";
+
+static struct sockaddr_in mp_link_addr(int i)
+{
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl((uint32_t)i + 1u);
+    a.sin_port = 0;
+    return a;
+}
+
+/* the route that an address is, -1 for a real address */
+static int mp_link_of(const struct sockaddr_in *a)
+{
+    uint32_t v = ntohl(a->sin_addr.s_addr);
+    return a->sin_port == 0 && v >= 1 && v <= MP_LINKS ? (int)v - 1 : -1;
+}
+
+/* the host's: whether a player has joined through route i (a finished key exchange alone doesn't count) */
+static int mp_link_has_player(const MpNet *n, int i)
+{
+    int p;
+    for (p = 1; p < MP_MAX_PLAYERS; p++)
+        if (n->peers[p].used && mp_link_of(&n->peers[p].addr) == i)
+            return 1;
+    return 0;
+}
+
+static void mp_route(MpNet *n, int i, char kind, const uint8_t *data, size_t k)
+{
+    uint8_t p[1400];
+    size_t code = strlen(n->cfg.room);
+    if (!code || code > MP_ROOM || 6 + code + MP_LINK_ID + k > sizeof p)
+        return;
+    memcpy(p, "PSY2", 4);
+    p[4] = (uint8_t)kind;
+    p[5] = (uint8_t)code;
+    memcpy(p + 6, n->cfg.room, code);
+    memcpy(p + 6 + code, n->links[i].id, MP_LINK_ID);
+    if (k)
+        memcpy(p + 6 + code + MP_LINK_ID, data, k);
+    mp_send_raw(n, p, 6 + code + MP_LINK_ID + k, &n->relay);
+}
+
+/* seals a kind byte and data for a route; the length, 0 when it doesn't fit */
+static size_t mp_seal(MpLink *l, uint8_t kind, const uint8_t *data, size_t k, uint8_t *out, size_t size)
+{
+    uint8_t plain[1300];
+    int i;
+    if (!l->ready || k + 1 > sizeof plain || k + 1 + MP_SEAL_EXTRA > size)
+        return 0;
+    plain[0] = kind;
+    if (k)
+        memcpy(plain + 1, data, k);
+    l->sent++;
+    for (i = 0; i < 8; i++)
+        out[i] = (uint8_t)(l->sent >> (8 * i));
+    if (hydro_secretbox_encrypt(out + 8, plain, k + 1, l->sent, mp_seal_context, l->keys.tx) != 0)
+        return 0;
+    return k + 1 + MP_SEAL_EXTRA;
+}
+
+/* opens a sealed datagram of a route into plain (its kind byte first); the length, 0 when it isn't genuine or new */
+static size_t mp_unseal(MpLink *l, const uint8_t *p, size_t k, uint8_t *plain, size_t size)
+{
+    uint64_t number = 0, back;
+    int i;
+    if (!l->ready || k <= MP_SEAL_EXTRA || k - MP_SEAL_EXTRA > size)
+        return 0;
+    for (i = 0; i < 8; i++)
+        number |= (uint64_t)p[i] << (8 * i);
+    back = l->highest - number;
+    if (!number || (number <= l->highest && (back >= 64 || (l->window >> back & 1))))
+        return 0;
+    if (hydro_secretbox_decrypt(plain, p + 8, k - 8, number, mp_seal_context, l->keys.rx) != 0)
+        return 0;
+    if (number > l->highest) {
+        l->window = number - l->highest >= 64 ? 0 : l->window << (number - l->highest);
+        l->highest = number;
+    }
+    l->window |= (uint64_t)1 << (l->highest - number);
+    return k - MP_SEAL_EXTRA;
+}
+
+static void mp_link_send(MpNet *n, int i, uint8_t kind, const uint8_t *data, size_t k)
+{
+    uint8_t sealed[1300];
+    size_t len = mp_seal(&n->links[i], kind, data, k, sealed, sizeof sealed);
+    if (len)
+        mp_route(n, i, 'D', sealed, len);
+}
+
+/* a name for the directory's fields: printable ASCII without '|', at most size - 1 bytes */
+static void mp_field(const char *in, char *out, size_t size, int code_only)
+{
+    size_t i = 0;
+    for (; *in && i + 1 < size; in++) {
+        unsigned char c = (unsigned char)*in;
+        if (code_only ? ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')
+                      : (c >= 0x20 && c < 0x7F && c != '|'))
+            out[i++] = (char)c;
+    }
+    out[i] = 0;
+}
+
+/* a room code as the directory takes it: A to Z, 0 to 9, - and _, at most MP_ROOM */
+static int mp_room_ok(const char *code)
+{
+    size_t i;
+    for (i = 0; code[i]; i++)
+        if (!((code[i] >= 'A' && code[i] <= 'Z') || (code[i] >= 'a' && code[i] <= 'z') || (code[i] >= '0' && code[i] <= '9') ||
+              code[i] == '-' || code[i] == '_') || i >= MP_ROOM)
+            return 0;
+    return i > 0;
+}
+
+static void mp_register(MpNet *n)
+{
+    char text[400], name[33], server[49], level[17];
+    mp_field(n->cfg.name, name, sizeof name, 0);
+    mp_field(n->cfg.level, level, sizeof level, 1);
+    if (n->cfg.server_name[0])
+        mp_field(n->cfg.server_name, server, sizeof server, 0);
+    else {
+        char made[64];
+        snprintf(made, sizeof made, "%s's game", name[0] ? name : "Host");
+        mp_field(made, server, sizeof server, 0);
+    }
+    snprintf(text, sizeof text, "PSYRELAY1|REGISTER3|%s|%d|%d|%s|%s|%s|%d|0|%s|%s|%d", n->cfg.room, mp_players(n),
+             MP_MAX_PLAYERS, mp_mode_id(n->cfg.mode), level[0] ? level : "LEVEL", name[0] ? name : "Host",
+             n->cfg.listed ? 1 : 0, server, MP_GAME, MP_VERSION);
+    mp_send_raw(n, (const uint8_t *)text, strlen(text), &n->relay);
+    n->registers_sent++;
+}
+
+static void mp_receive(MpNet *n, const uint8_t *d, int got, const struct sockaddr_in *from, uint32_t now);
+
+/* a "PSYRELAY1|..." answer from the directory */
+static void mp_directory_said(MpNet *n, const char *text, uint32_t now)
+{
+    char cmd[24] = "", rest[64] = "";
+    const char *bar = strchr(text + 10, '|');
+    size_t k = bar ? (size_t)(bar - (text + 10)) : strlen(text + 10);
+    (void)now;
+    if (k >= sizeof cmd)
+        return;
+    memcpy(cmd, text + 10, k);
+    cmd[k] = 0;
+    if (bar)
+        snprintf(rest, sizeof rest, "%s", bar + 1);
+    if (!strcmp(cmd, "REGISTERED") && n->cfg.role == MP_HOST) {
+        if (!n->registered)
+            mp_say(n, "the PsyNet directory has room %s%s", n->cfg.room, n->cfg.listed ? ", in the public list" : "");
+        n->registered = 1;
+    } else if (!strcmp(cmd, "TAKEN") && n->cfg.role == MP_HOST && n->room_tries >= 8) {
+        if (strcmp(n->error, "PsyNet: TAKEN"))
+            mp_say(n, "no free room code on the PsyNet directory after %d tries: Host again for a new code", n->room_tries);
+        snprintf(n->error, sizeof n->error, "PsyNet: TAKEN");
+    } else if (!strcmp(cmd, "TAKEN") && n->cfg.role == MP_HOST) {
+        char longer[MP_ROOM + 1];
+        size_t base = strlen(n->room_base);
+        /* another game has this code: the launcher's code with a number after it */
+        snprintf(longer, sizeof longer, "%.*s-%u", (int)(base > MP_ROOM - 4 ? MP_ROOM - 4 : base), n->room_base,
+                 (unsigned)hydro_random_uniform(900) + 100u);
+        mp_say(n, "room %s is taken on the PsyNet directory: trying %s", n->cfg.room, longer);
+        snprintf(n->cfg.room, sizeof n->cfg.room, "%s", longer);
+        n->room_tries++;
+        n->registered = 0;
+        n->last_register = now - MP_REGISTER_MS;
+    } else if (!strcmp(cmd, "NOTFOUND") && n->cfg.role == MP_JOIN) {
+        if (!n->room_missing)
+            mp_say(n, "the PsyNet directory has no room %s (yet): still asking", n->cfg.room);
+        n->room_missing = 1;
+    } else if (!strcmp(cmd, "UNSUPPORTED_GAME")) {
+        if (strcmp(n->error, "PsyNet: UNSUPPORTED_GAME"))
+            mp_say(n, "the PsyNet server doesn't take DCotE games: its operator adds \"%s\" to PSYNET_GAMES", MP_GAME);
+        snprintf(n->error, sizeof n->error, "PsyNet: UNSUPPORTED_GAME");
+    } else if (!strcmp(cmd, "FULL") || !strcmp(cmd, "RATE_LIMIT") || !strcmp(cmd, "INVALID_NAME") ||
+               !strcmp(cmd, "INVALID_ROOM") || !strcmp(cmd, "BLOCKED_NAME") || !strcmp(cmd, "ERROR")) {
+        if (!n->error[0] || strncmp(n->error, "PsyNet", 6))
+            mp_say(n, "the PsyNet directory refused: %s %s", cmd, rest);
+        snprintf(n->error, sizeof n->error, "PsyNet: %s", cmd);
+    }
+}
+
+/* a "PSY2" datagram from the relay */
+static void mp_psynet_input(MpNet *n, const uint8_t *p, size_t k, uint32_t now)
+{
+    size_t code = strlen(n->cfg.room), len;
+    const uint8_t *id, *data;
+    uint8_t plain[1300];
+    int i, kind;
+    MpLink *l = NULL;
+    if (k < 6 + code + MP_LINK_ID || p[5] != code || memcmp(p + 6, n->cfg.room, code))
+        return;
+    kind = p[4];
+    id = p + 6 + code;
+    data = id + MP_LINK_ID;
+    k -= 6 + code + MP_LINK_ID;
+    for (i = 0; i < MP_LINKS; i++)
+        if (n->links[i].used && !memcmp(n->links[i].id, id, MP_LINK_ID)) {
+            l = &n->links[i];
+            break;
+        }
+    if (n->cfg.role == MP_HOST && kind == 'Q' && !k) {
+        if (!l) {
+            int pending = -1;
+            /* a free place, else the oldest route whose player never sent a sealed datagram */
+            for (i = 0; i < MP_LINKS && n->links[i].used; i++)
+                if (!n->links[i].opened && (pending < 0 || now - n->links[i].born > now - n->links[pending].born))
+                    pending = i;
+            if (i == MP_LINKS) {
+                if (pending < 0)
+                    return;   /* every route has a player */
+                i = pending;
+            }
+            l = &n->links[i];
+            memset(l, 0, sizeof *l);
+            l->used = 1;
+            l->born = now;
+            memcpy(l->id, id, MP_LINK_ID);
+            hydro_kx_keygen(&l->host_key);
+        }
+        if (!l->opened)
+            l->heard = now;
+        mp_route(n, (int)(l - n->links), 'K', l->host_key.pk, sizeof l->host_key.pk);
+        return;
+    }
+    if (!l)
+        return;
+    i = (int)(l - n->links);
+    if (n->cfg.role == MP_JOIN && kind == 'K' && k == hydro_kx_PUBLICKEYBYTES) {
+        if (!l->ready) {
+            if (hydro_kx_n_1(&l->keys, l->answer, NULL, data) != 0)
+                return;
+            l->ready = 1;
+            l->born = now;
+            n->room_missing = 0;
+            mp_say(n, "reached room %s through the PsyNet relay", n->cfg.room);
+        }
+        mp_route(n, i, 'R', l->answer, sizeof l->answer);
+    } else if (n->cfg.role == MP_HOST && kind == 'R' && k == hydro_kx_N_PACKET1BYTES) {
+        if (!l->ready) {
+            if (hydro_kx_n_2(&l->keys, data, NULL, &l->host_key) != 0)
+                return;
+            l->ready = 1;
+        }
+        if (!l->opened)
+            l->heard = now;
+        mp_link_send(n, i, 'P', NULL, 0);
+    } else if (kind == 'D' && (len = mp_unseal(l, data, k, plain, sizeof plain)) > 0) {
+        struct sockaddr_in from = mp_link_addr(i);
+        l->heard = now;
+        if (plain[0] == 'G')
+            mp_receive(n, plain + 1, (int)len - 1, &from, now);
+    } else if (kind == 'D' && n->cfg.role == MP_JOIN && !l->heard && ++l->unopened == 3) {
+        /* the key exchange went through, but the host's datagrams don't open: another game's room with this code
+         * (each game seals with its own context, psynet-server's protocol.md) */
+        mp_say(n, "room %s answered, but not as a DCotE game: it is probably another game's room. Check the code",
+               n->cfg.room);
+        n->room_other_game = 1;
+    }
+}
+
+/* the routes' upkeep each frame: the host registers and forgets silent routes; a joining player asks and keeps its
+ * route open */
+static void mp_psynet_update(MpNet *n, uint32_t now)
+{
+    int i;
+    if (n->cfg.role == MP_HOST) {
+        if (strcmp(n->error, "PsyNet: TAKEN") && (!n->last_register || now - n->last_register >= MP_REGISTER_MS)) {
+            n->last_register = now ? now : 1;
+            mp_register(n);
+            if (!n->registered && n->registers_sent == 3) {
+                char where[32];
+                mp_addr_text(&n->relay, where, sizeof where);
+                mp_say(n, "no answer from the PsyNet directory at %s: it may be an older PsyNet server (before "
+                          "psynet-server 2.0), or UDP to it is blocked", where);
+            }
+        }
+        for (i = 0; i < MP_LINKS; i++)
+            n->links[i].opened = n->links[i].used && mp_link_has_player(n, i);
+        for (i = 0; i < MP_LINKS; i++)
+            if (n->links[i].used && (now - n->links[i].heard > MP_LINK_MS ||
+                                     (!n->links[i].opened && now - n->links[i].born > MP_PENDING_MS)))
+                n->links[i].used = 0;
+        return;
+    }
+    if (n->links[0].ready && (n->links[0].heard ? now - n->links[0].heard > MP_LINK_MS
+                                                : now - n->links[0].born > MP_PENDING_MS)) {
+        /* the host has forgotten this route (it went quiet, or the key exchange never finished in time): a new one */
+        mp_say(n, "the route to room %s went quiet: asking for a new one", n->cfg.room);
+        memset(&n->links[0], 0, sizeof n->links[0]);
+        n->links[0].used = 1;
+        hydro_random_buf(n->links[0].id, MP_LINK_ID);
+        n->last_ask = 0;
+    }
+    if (!n->links[0].ready) {
+        if (!n->last_ask || now - n->last_ask >= MP_JOIN_MS) {
+            n->last_ask = now ? now : 1;
+            mp_route(n, 0, 'Q', NULL, 0);
+        }
+    } else if (!n->links[0].heard && now - n->last_ask >= MP_JOIN_MS) {
+        n->last_ask = now ? now : 1;
+        mp_route(n, 0, 'R', n->links[0].answer, sizeof n->links[0].answer);   /* until the host answers */
+    } else if (now - n->links[0].last_sent >= MP_REGISTER_MS) {
+        n->links[0].last_sent = now;
+        mp_link_send(n, 0, 'P', NULL, 0);
+    }
+}
+
+/* To another game: through its PsyNet route when it has one, otherwise straight to its address. */
+static void mp_send(MpNet *n, const uint8_t *data, size_t k, const struct sockaddr_in *to)
+{
+    int i = n->psynet ? mp_link_of(to) : -1;
+    if (i >= 0) {
+        if (n->links[i].used && n->links[i].ready)
+            mp_link_send(n, i, 'G', data, k);
+        return;
+    }
+    mp_send_raw(n, data, k, to);
 }
 
 /* Opens the socket: the host listens on its port, a joining player on any. 1 on success; error says why. */
@@ -494,7 +882,34 @@ static int mp_open(MpNet *n, const MpConfig *cfg, void (*log)(const char *))
         return 0;
     }
 #endif
-    if (n->cfg.role == MP_JOIN && !mp_resolve(n->cfg.address, n->cfg.port, &n->host)) {
+    n->cfg.relay[sizeof n->cfg.relay - 1] = n->cfg.room[MP_ROOM] = n->cfg.server_name[sizeof n->cfg.server_name - 1] = 0;
+    if (n->cfg.relay[0] && n->cfg.room[0]) {
+        /* PsyNet (#244): the relay's "host:port" */
+        char host[64];
+        const char *colon = strrchr(n->cfg.relay, ':');
+        int port = colon ? atoi(colon + 1) : MP_RELAY_PORT;
+        snprintf(host, sizeof host, "%.*s", colon ? (int)(colon - n->cfg.relay) : (int)strlen(n->cfg.relay), n->cfg.relay);
+        if (!mp_room_ok(n->cfg.room)) {
+            snprintf(n->error, sizeof n->error, "the room code %s has other characters than A to Z, 0 to 9, - and _",
+                     n->cfg.room);
+            return 0;
+        }
+        if (hydro_init() != 0) {
+            snprintf(n->error, sizeof n->error, "PsyNet's encryption can't start");
+            return 0;
+        }
+        if (port < 1 || port > 65535 || !mp_resolve(host, port, &n->relay)) {
+            snprintf(n->error, sizeof n->error, "the PsyNet server %s can't be found", n->cfg.relay);
+            return 0;
+        }
+        n->psynet = 1;
+        snprintf(n->room_base, sizeof n->room_base, "%s", n->cfg.room);
+        if (n->cfg.role == MP_JOIN) {
+            n->host = mp_link_addr(0);
+            n->links[0].used = 1;
+            hydro_random_buf(n->links[0].id, MP_LINK_ID);
+        }
+    } else if (n->cfg.role == MP_JOIN && !mp_resolve(n->cfg.address, n->cfg.port, &n->host)) {
         snprintf(n->error, sizeof n->error, "the address %s can't be found", n->cfg.address);
         return 0;
     }
@@ -529,6 +944,11 @@ static int mp_open(MpNet *n, const MpConfig *cfg, void (*log)(const char *))
         n->peers[0].used = 1;
         memcpy(n->peers[0].name, n->cfg.name, MP_NAME);
         mp_say(n, "hosting %s on UDP port %d", n->cfg.level, n->cfg.port);
+        if (n->psynet)
+            mp_say(n, "and as room %s on the PsyNet server %s%s", n->cfg.room, n->cfg.relay,
+                   n->cfg.listed ? ", in the public list" : "");
+    } else if (n->psynet) {
+        mp_say(n, "joining room %s through the PsyNet server %s, protocol version %d", n->cfg.room, n->cfg.relay, MP_VERSION);
     } else {
         char where[32];
         mp_addr_text(&n->host, where, sizeof where);
@@ -551,6 +971,11 @@ static void mp_close(MpNet *n)
     int i;
     if (n->fd == MP_NO_SOCKET)
         return;
+    if (n->psynet && n->cfg.role == MP_HOST) {
+        char text[64];
+        snprintf(text, sizeof text, "PSYRELAY1|UNREGISTER|%s", n->cfg.room);
+        mp_send_raw(n, (const uint8_t *)text, strlen(text), &n->relay);
+    }
     if (n->cfg.role == MP_JOIN && n->slot >= 0) {
         mp_send_kind(n, MSG_LEAVE, n->slot, &n->host);
     } else if (n->cfg.role == MP_HOST) {
@@ -1086,6 +1511,73 @@ static void mp_join_read(MpNet *n, MpBuf *b, int kind, int sender, uint32_t seq,
 
 /* Reads every datagram that came, sends this player's state at most every MP_STATE_MS (state may be NULL while it has
  * none, such as in a menu), and forgets players that went silent. Call it once a frame. */
+/* one game datagram, straight from its sender or opened from a PsyNet route */
+static void mp_receive(MpNet *n, const uint8_t *d, int got, const struct sockaddr_in *from, uint32_t now)
+{
+    MpBuf b = { (uint8_t *)d, (size_t)got, 0, 0 };
+    int kind, sender;
+    uint32_t session, seq;
+    if (got < MP_HEADER || memcmp(d, "DCMP", 4) != 0)
+        return;
+    if (d[4] != MP_VERSION) {
+        /* The header stays the same in every version, and so does REFUSE: a host tells a player of another
+         * version, and that player knows why, instead of waiting. */
+        if (n->cfg.role == MP_HOST && (d[5] == MSG_JOIN || d[5] == MSG_PING)) {
+            if (!mp_same_addr(from, &n->last_pinger) || now - n->last_ping_log > 10000) {
+                char where[32];
+                mp_addr_text(from, where, sizeof where);
+                mp_say(n, "%s has protocol version %d, not %d: refused", where, d[4], MP_VERSION);
+                n->last_pinger = *from;
+                n->last_ping_log = now;
+            }
+            mp_refuse(n, REFUSE_BUILD, from);
+        }
+        else if (n->cfg.role == MP_JOIN && d[5] == MSG_REFUSE && got == MP_HEADER + 1 && mp_same_addr(from, &n->host) &&
+                 !n->refused) {
+            n->refused = REFUSE_BUILD;
+            mp_say(n, "the host refused: a different version of the game");
+        }
+        return;
+    }
+    b.at = 5;
+    kind = mp_get8(&b);
+    sender = mp_get8(&b);
+    mp_get8(&b);
+    session = mp_get32(&b);
+    seq = mp_get32(&b);
+    if (session != n->cfg.session || (size_t)got != MP_HEADER + mp_body(kind))
+        return;
+    if (kind == MSG_PING) {
+        if (n->cfg.role == MP_HOST) {
+            uint8_t p[MP_HEADER + 1 + MP_LEVEL + 4];
+            MpBuf w = { p, sizeof p, 0, 0 };
+            uint8_t flags = (uint8_t)((n->cfg.allow_mods ? 1 : 0) | (n->cfg.friendly_fire ? 2 : 0) |
+                                      (n->cfg.coop_enemies ? 4 : 0));
+            mp_header(n, &w, MSG_PONG, 0);
+            mp_put8(&w, (uint8_t)mp_players(n));
+            mp_putname(&w, n->cfg.level, MP_LEVEL);
+            mp_put8(&w, (uint8_t)(n->cfg.difficulty >= 1 && n->cfg.difficulty <= 4 ? n->cfg.difficulty : 0));
+            mp_put8(&w, flags);
+            mp_put8(&w, (uint8_t)(n->cfg.mode >= 0 && n->cfg.mode < MP_MODE_COUNT ? n->cfg.mode : 0));
+            mp_put8(&w, MP_MAX_PLAYERS);
+            if (!w.bad)
+                mp_send(n, p, w.at, from);
+            if (!mp_same_addr(from, &n->last_pinger) || now - n->last_ping_log > 10000) {
+                char where[32];
+                mp_addr_text(from, where, sizeof where);
+                mp_say(n, "a launcher at %s checked that this game hosts", where);
+                n->last_pinger = *from;
+                n->last_ping_log = now;
+            }
+        }
+        return;
+    }
+    if (n->cfg.role == MP_HOST)
+        mp_host_read(n, &b, kind, seq, from, now);
+    else
+        mp_join_read(n, &b, kind, sender, seq, from, now);
+}
+
 static void mp_update(MpNet *n, const MpState *state, uint32_t now)
 {
     uint8_t d[1200];   /* the longest datagram is a world batch, 865 bytes */
@@ -1099,10 +1591,7 @@ static void mp_update(MpNet *n, const MpState *state, uint32_t now)
 #else
         socklen_t size = sizeof from;
 #endif
-        int got = (int)recvfrom(n->fd, (char *)d, sizeof d, 0, (struct sockaddr *)&from, &size);
-        MpBuf b = { d, 0, 0, 0 };
-        int kind, sender;
-        uint32_t session, seq;
+        int got = (int)recvfrom(n->fd, (char *)d, sizeof d - 1, 0, (struct sockaddr *)&from, &size);
         if (got < 0) {
 #ifdef _WIN32
             int e = WSAGetLastError();
@@ -1111,67 +1600,19 @@ static void mp_update(MpNet *n, const MpState *state, uint32_t now)
 #endif
             break;
         }
-        b.n = (size_t)got;
-        if (got < MP_HEADER || memcmp(d, "DCMP", 4) != 0)
-            continue;
-        if (d[4] != MP_VERSION) {
-            /* The header stays the same in every version, and so does REFUSE: a host tells a player of another
-             * version, and that player knows why, instead of waiting. */
-            if (n->cfg.role == MP_HOST && (d[5] == MSG_JOIN || d[5] == MSG_PING)) {
-                if (!mp_same_addr(&from, &n->last_pinger) || now - n->last_ping_log > 10000) {
-                    char where[32];
-                    mp_addr_text(&from, where, sizeof where);
-                    mp_say(n, "%s has protocol version %d, not %d: refused", where, d[4], MP_VERSION);
-                    n->last_pinger = from;
-                    n->last_ping_log = now;
-                }
-                mp_refuse(n, REFUSE_BUILD, &from);
-            }
-            else if (n->cfg.role == MP_JOIN && d[5] == MSG_REFUSE && got == MP_HEADER + 1 && mp_same_addr(&from, &n->host) &&
-                     !n->refused) {
-                n->refused = REFUSE_BUILD;
-                mp_say(n, "the host refused: a different version of the game");
+        if (n->psynet && mp_same_addr(&from, &n->relay)) {
+            if (got >= 4 && !memcmp(d, "PSY2", 4))
+                mp_psynet_input(n, d, (size_t)got, now);
+            else if (got >= 10 && got < (int)sizeof d && !memcmp(d, "PSYRELAY1|", 10)) {
+                d[got] = 0;
+                mp_directory_said(n, (const char *)d, now);
             }
             continue;
         }
-        b.at = 5;
-        kind = mp_get8(&b);
-        sender = mp_get8(&b);
-        mp_get8(&b);
-        session = mp_get32(&b);
-        seq = mp_get32(&b);
-        if (session != n->cfg.session || (size_t)got != MP_HEADER + mp_body(kind))
-            continue;
-        if (kind == MSG_PING) {
-            if (n->cfg.role == MP_HOST) {
-                uint8_t p[MP_HEADER + 1 + MP_LEVEL + 4];
-                MpBuf w = { p, sizeof p, 0, 0 };
-                uint8_t flags = (uint8_t)((n->cfg.allow_mods ? 1 : 0) | (n->cfg.friendly_fire ? 2 : 0) |
-                                          (n->cfg.coop_enemies ? 4 : 0));
-                mp_header(n, &w, MSG_PONG, 0);
-                mp_put8(&w, (uint8_t)mp_players(n));
-                mp_putname(&w, n->cfg.level, MP_LEVEL);
-                mp_put8(&w, (uint8_t)(n->cfg.difficulty >= 1 && n->cfg.difficulty <= 4 ? n->cfg.difficulty : 0));
-                mp_put8(&w, flags);
-                mp_put8(&w, (uint8_t)(n->cfg.mode >= 0 && n->cfg.mode < MP_MODE_COUNT ? n->cfg.mode : 0));
-                mp_put8(&w, MP_MAX_PLAYERS);
-                if (!w.bad)
-                    mp_send(n, p, w.at, &from);
-                if (!mp_same_addr(&from, &n->last_pinger) || now - n->last_ping_log > 10000) {
-                    char where[32];
-                    mp_addr_text(&from, where, sizeof where);
-                    mp_say(n, "a launcher at %s checked that this game hosts", where);
-                    n->last_pinger = from;
-                    n->last_ping_log = now;
-                }
-            }
-            continue;
-        }
-        if (n->cfg.role == MP_HOST)
-            mp_host_read(n, &b, kind, seq, &from, now);
-        else
-            mp_join_read(n, &b, kind, sender, seq, &from, now);
+        mp_receive(n, d, got, &from, now);
     }
+    if (n->psynet)
+        mp_psynet_update(n, now);
 
     if (n->cfg.role == MP_HOST) {
         for (i = 1; i < MP_MAX_PLAYERS; i++)
