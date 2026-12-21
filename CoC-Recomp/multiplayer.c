@@ -257,18 +257,18 @@ static void m_notice(const char *text) { rt_cocoa_notice(text); }
 static int m_vm_call(uint32_t id, const char *name, int count, const int32_t *numbers)
 {
     static uint32_t scratch;   /* 0x000 the context, 0x100 the name, 0x180 a value to copy from */
-    size_t len = strlen(name);
+    size_t len = name ? strlen(name) : 0;
     uint32_t value, result, args[2];
-    int k;
+    int k, first = name ? 0 : 1;   /* no name: the numbers only */
     if (count < 0 || count > 4 || len >= 0x80)
         return 0;
     if (!scratch && !(scratch = gcalloc(1, 0x200)))
         return 0;
     for (k = 0; k < 0x100; k += 4)
         wr32(scratch + (uint32_t)k, 0);
-    for (k = 0; k <= (int)len; k++)
+    for (k = 0; name && k <= (int)len; k++)
         wr8(scratch + 0x100u + (uint32_t)k, (uint8_t)name[k]);
-    for (k = 0; k <= count; k++) {
+    for (k = first; k <= count; k++) {
         value = call_this(0x005AE060u, MP_VM_VALUES, 0, NULL);
         if (!value)
             return 0;
@@ -276,9 +276,9 @@ static int m_vm_call(uint32_t id, const char *name, int count, const int32_t *nu
         wr32(scratch + 0x181u, k ? (uint32_t)numbers[k - 1] : scratch + 0x100u);
         args[0] = scratch + 0x180u;
         call_this(0x005B16E0u, value, 1, args);
-        wr32(scratch + 0xCu + 4u * (uint32_t)k, value);
+        wr32(scratch + 0xCu + 4u * (uint32_t)(k - first), value);
     }
-    wr32(scratch + 0x8Cu, (uint32_t)count + 1);
+    wr32(scratch + 0x8Cu, (uint32_t)(count + 1 - first));
     args[0] = id;
     args[1] = scratch;
     result = call_this(0x00608BC0u, 0, 2, args);
@@ -418,6 +418,17 @@ void I_coc_vm_dispatch(CPU *c)
     }
     if (!mpg.on || mpg.wc_applying || !ctx || !(shape = mpg_world_command_shape(id)))
         return;
+    if (shape == MPG_WC_NUMBERS) {
+        /* (number, number) and no name: a journal entry (#232) */
+        a = mp_vm_arg(ctx, 2, 0, 2);
+        b = mp_vm_arg(ctx, 2, 1, 2);
+        if (!a || !b)
+            return;
+        so = rd32(ctx + 0xBCu);
+        mpg_world_command(id, so && mp_guest_string(so, script, sizeof script) ? script : NULL, "#", (int32_t)rd32(a + 1),
+                          (int32_t)rd32(b + 1), now_ms());
+        return;
+    }
     n = shape == MPG_WC_NAME_TWO ? 3 : 2;
     text = mp_vm_arg(ctx, n, 0, 3);
     a = mp_vm_arg(ctx, n, 1, 2);
