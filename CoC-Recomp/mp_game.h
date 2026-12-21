@@ -183,7 +183,7 @@ typedef struct {
     int (*vm_call)(uint32_t id, const char *name, int count, const int32_t *numbers);
                                        /* calls the game's script function of this number (the dispatcher 0x608BC0)
                                           as a level script would, with the name and then the numbers as its
-                                          arguments: 1 if it was called. NULL op: what level scripts set to objects
+                                          arguments (NULL name: the numbers only): 1 if it was called. NULL op: what level scripts set to objects
                                           isn't shared (#230) */
 } MpGameOps;
 
@@ -192,11 +192,12 @@ typedef struct {
  * The numbers are the game's own (the dispatcher 0x608BC0 and its handlers' names), not the script compiler's.
  * Left out: doors' open, closed and locked (shared already: mpg_doors), the player's sanity (Sm*), and the ones that
  * act on the whole level (EnableTriggers, EnablePhysics) or once (ForceDoorOpen, SetDoorNextBreakStage).
- * MPG_WC_NAME_NUMBER: (name, number). MPG_WC_NAME_TWO: (name, number, number).
+ * MPG_WC_NAME_NUMBER: (name, number). MPG_WC_NAME_TWO: (name, number, number). MPG_WC_NUMBERS: (number, number) with no
+ * name, kept as a set: "<a>.<b>" is 1 once any game called it (journal entries, #232).
  * The last rows are the scripts' world globals (#232): what one game's scripts decided ("Cultist1_Dead") the others'
  * scripts read too. MPG_WC_GLOBAL: a global, kept to this game when its name is a player's own (mpg_global_mine).
  * MPG_WC_ENTRY: (array, index, number), shared per entry. MPG_WC_EVERY_LEVEL: kept across levels (persistent). */
-enum { MPG_WC_NAME_NUMBER = 1, MPG_WC_NAME_TWO = 2 };
+enum { MPG_WC_NAME_NUMBER = 1, MPG_WC_NAME_TWO = 2, MPG_WC_NUMBERS = 3 };
 enum { MPG_WC_GLOBAL = 1, MPG_WC_ENTRY = 2, MPG_WC_EVERY_LEVEL = 4 };
 static const struct { uint16_t id; uint8_t shape; const char *name; uint8_t flags; } mpg_world_commands[] = {
     { 240, MPG_WC_NAME_NUMBER, "SetDoorAutoClose", 0 },        { 315, MPG_WC_NAME_NUMBER, "RigidBodyShow", 0 },
@@ -222,6 +223,7 @@ static const struct { uint16_t id; uint8_t shape; const char *name; uint8_t flag
     { 713, MPG_WC_NAME_NUMBER, "PsSetVisibility", 0 },         { 720, MPG_WC_NAME_NUMBER, "SetDoorPhysicsEnabled", 0 },
     { 733, MPG_WC_NAME_NUMBER, "EnableClingTarget", 0 },
     { 247, MPG_WC_NAME_NUMBER, "AddToInventory", 0 },          { 554, MPG_WC_NAME_TWO, "AddPlayerWeaponItem", 0 },
+    { 625, MPG_WC_NUMBERS, "JournalAddEntry", MPG_WC_EVERY_LEVEL },
     { 210, MPG_WC_NAME_NUMBER, "SetGlobalInt", MPG_WC_GLOBAL },
     { 414, MPG_WC_NAME_TWO, "SetGlobalIntArrayEntry", MPG_WC_GLOBAL | MPG_WC_ENTRY },
     { 660, MPG_WC_NAME_NUMBER, "SetGlobalIntPersistent", MPG_WC_GLOBAL | MPG_WC_EVERY_LEVEL },
@@ -2064,10 +2066,18 @@ static int32_t mpg_world_command_value(uint32_t id, int shape, int32_t a, int32_
  * MPG_WC_NAME_TWO). The hook calls this before the function runs. */
 static void mpg_world_command(uint32_t id, const char *script, const char *name, int32_t a, int32_t b, uint32_t now)
 {
-    char key[MP_KEY];
+    char key[MP_KEY], pair[24];
     struct MpWc *w;
     int shape = mpg_world_command_shape(id), known, had, share;
     int32_t value, world = 0, before;
+    if (shape == MPG_WC_NUMBERS) {
+        /* a journal entry (#232): (section, entry) is the key, shared in co-op */
+        if (mpg_mode() != MP_MODE_COOP || a < 0 || b < 0)
+            return;
+        snprintf(pair, sizeof pair, "%ld.%ld", (long)a, (long)b);
+        name = pair;
+        a = 1;
+    }
     if (!mpg.on || !shape || mpg.wc_applying || !name ||
         ((mpg_world_command_flags(id) & MPG_WC_GLOBAL) && mpg_global_mine(name)) ||
         !mpg_world_command_key(id, name, a, key, sizeof key))
@@ -2153,7 +2163,9 @@ static void mpg_world_commands_frame(uint32_t now)
         name = end + 1;
         if ((flags & MPG_WC_GLOBAL) && mpg_global_mine(name))
             continue;
-        if ((id == 247 || id == 554) && mpg_mode() != MP_MODE_COOP)
+        if ((id == 247 || id == 554 || shape == MPG_WC_NUMBERS) && mpg_mode() != MP_MODE_COOP)
+            continue;
+        if (shape == MPG_WC_NUMBERS && value != 1)
             continue;
         w = mpg_wc_find(e->key, 1);
         if (!w || w->noisy || (w->changed_at && w->value == value))
@@ -2168,12 +2180,19 @@ static void mpg_world_commands_frame(uint32_t now)
             numbers[0] = (int32_t)strtol(open + 1, NULL, 10);
             numbers[1] = value;
             name = array;
+        } else if (shape == MPG_WC_NUMBERS) {
+            /* "<a>.<b>": both numbers go to the function, and no name */
+            char *dot;
+            numbers[0] = (int32_t)strtol(name, &dot, 10);
+            if (*dot != '.')
+                continue;
+            numbers[1] = (int32_t)strtol(dot + 1, NULL, 10);
         } else {
             numbers[0] = shape == MPG_WC_NAME_TWO ? (int32_t)(int16_t)(value & 0xFFFF) : value;
             numbers[1] = (int32_t)value >> 16;
         }
         mpg.wc_applying = 1;
-        if (mpg.ops.vm_call((uint32_t)id, name, shape == MPG_WC_NAME_TWO ? 2 : 1, numbers)) {
+        if (mpg.ops.vm_call((uint32_t)id, shape == MPG_WC_NUMBERS ? NULL : name, shape == MPG_WC_NAME_NUMBER ? 1 : 2, numbers)) {
             w->value = value;
             w->changed_at = now ? now : 1;
             mpg_say("%s(%s) is %ld in another game: set here", mpg_world_command_name((uint32_t)id), name, (long)value);
