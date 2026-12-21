@@ -65,6 +65,9 @@ typedef int mp_socket;
 #define MP_ROOM 32            /* PsyNet: the longest room code */
 #define MP_GAME "dcote"       /* PsyNet: this game's ID on psynet-server */
 #define MP_RELAY_PORT 27779
+#define MP_LAN_PORT 39742     /* LAN game finding (#245): hosts broadcast a beacon here; launchers listen */
+#define MP_BEACON_MS 1500u    /* a host's beacon this often */
+#define MP_BEACON "DCOTELAN1"
 #define MP_LINKS 16           /* PsyNet: routes a host keeps (more players than places, for rejoins) */
 #define MP_LINK_ID 16
 #define MP_REGISTER_MS 5000u  /* PsyNet: the host registers its room this often; the directory forgets it after 30 s */
@@ -317,7 +320,16 @@ typedef struct {
     int room_other_game;      /* PsyNet, a joining player: the room answers, but it is another game's */
     int room_tries;           /* PsyNet, the host: room codes tried after the directory said one was taken */
     char room_base[MP_ROOM + 1];   /* PsyNet, the host: the room code the launcher chose */
+    uint32_t last_beacon;     /* LAN (#245), the host: when its beacon last went out */
 } MpNet;
+
+/* A LAN beacon (#245), one line of text so the launchers read it without libraries:
+ *   DCOTELAN1|version|game port|players|max players|mode|level|host name|password|room name
+ * Fields keep no "|" and no control characters; later versions may add fields after the room name. */
+typedef struct {
+    int version, port, players, max_players, password;
+    char mode[24], level[MP_LEVEL], host[MP_NAME], name[49];
+} MpBeacon;
 
 /* ---- logging --------------------------------------------------------------------------------- */
 
@@ -650,6 +662,80 @@ static int mp_room_ok(const char *code)
     return i > 0;
 }
 
+/* the host's LAN beacon (#245): to the whole local network, on MP_LAN_PORT */
+static int mp_beacon_text(const MpNet *n, char *text, size_t size)
+{
+    char name[MP_NAME], level[MP_LEVEL], server[49];
+    mp_field(n->cfg.name, name, sizeof name, 0);
+    mp_field(n->cfg.level, level, sizeof level, 1);
+    mp_field(n->cfg.server_name, server, sizeof server, 0);
+    return snprintf(text, size, MP_BEACON "|%d|%d|%d|%d|%s|%s|%s|0|%s", MP_VERSION, n->cfg.port, mp_players(n),
+                    MP_MAX_PLAYERS, mp_mode_id(n->cfg.mode), level[0] ? level : "01_HOUSE", name[0] ? name : "Host",
+                    server);
+}
+
+/* one beacon, or 0 for anything that isn't one (wrong start, missing or bad numbers, overlong fields) */
+static int mp_beacon_parse(const char *text, MpBeacon *b)
+{
+    const char *f[10];
+    size_t len[10];
+    int k = 0, i;
+    const char *at = text;
+    memset(b, 0, sizeof *b);
+    while (k < 10) {
+        const char *bar = strchr(at, '|');
+        f[k] = at;
+        len[k] = bar ? (size_t)(bar - at) : strlen(at);
+        k++;
+        if (!bar)
+            break;
+        at = bar + 1;
+    }
+    if (k < 9 || len[0] != strlen(MP_BEACON) || memcmp(f[0], MP_BEACON, len[0]))
+        return 0;
+    for (i = 1; i < 5; i++) {
+        size_t c;
+        if (!len[i] || len[i] > 5)
+            return 0;
+        for (c = 0; c < len[i]; c++)
+            if (f[i][c] < '0' || f[i][c] > '9')
+                return 0;
+    }
+    b->version = atoi(f[1]);
+    b->port = atoi(f[2]);
+    b->players = atoi(f[3]);
+    b->max_players = atoi(f[4]);
+    if (b->port < 1 || b->port > 65535 || b->max_players < 1 || b->players > b->max_players)
+        return 0;
+    if (len[5] >= sizeof b->mode || len[6] >= sizeof b->level || len[7] >= sizeof b->host || !len[7] ||
+        len[8] != 1 || (f[8][0] != '0' && f[8][0] != '1') || (k > 9 && len[9] >= sizeof b->name))
+        return 0;
+    memcpy(b->mode, f[5], len[5]);
+    memcpy(b->level, f[6], len[6]);
+    memcpy(b->host, f[7], len[7]);
+    b->password = f[8][0] == '1';
+    if (k > 9)
+        memcpy(b->name, f[9], len[9]);
+    for (i = 0; b->host[i]; i++)
+        if ((unsigned char)b->host[i] < 32)
+            return 0;
+    return 1;
+}
+
+static void mp_beacon(MpNet *n)
+{
+    char text[200];
+    struct sockaddr_in all;
+    int k = mp_beacon_text(n, text, sizeof text);
+    if (k <= 0 || (size_t)k >= sizeof text)
+        return;
+    memset(&all, 0, sizeof all);
+    all.sin_family = AF_INET;
+    all.sin_addr.s_addr = htonl(0xFFFFFFFFu);   /* this network: routers don't pass it on */
+    all.sin_port = htons(MP_LAN_PORT);
+    sendto(n->fd, text, k, 0, (const struct sockaddr *)&all, sizeof all);   /* errors aren't logged: no LAN is fine */
+}
+
 static void mp_register(MpNet *n)
 {
     char text[400], name[33], server[49], level[17];
@@ -940,6 +1026,8 @@ static int mp_open(MpNet *n, const MpConfig *cfg, void (*log)(const char *))
     fcntl(n->fd, F_SETFL, fcntl(n->fd, F_GETFL, 0) | O_NONBLOCK);
 #endif
     if (n->cfg.role == MP_HOST) {
+        int on = 1;
+        setsockopt(n->fd, SOL_SOCKET, SO_BROADCAST, (const char *)&on, sizeof on);   /* for the LAN beacon (#245) */
         n->slot = 0;
         n->peers[0].used = 1;
         memcpy(n->peers[0].name, n->cfg.name, MP_NAME);
@@ -1655,6 +1743,10 @@ static void mp_update(MpNet *n, const MpState *state, uint32_t now)
     }
 
     mp_world_update(n, now);
+    if (n->cfg.role == MP_HOST && (!n->last_beacon || now - n->last_beacon >= MP_BEACON_MS)) {
+        n->last_beacon = now ? now : 1;
+        mp_beacon(n);
+    }
     if (state && n->slot >= 0 && now - n->last_state >= MP_STATE_MS) {
         n->last_state = now;
         if (n->cfg.role == MP_HOST) {
