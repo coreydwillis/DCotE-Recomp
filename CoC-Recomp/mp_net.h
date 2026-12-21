@@ -716,9 +716,12 @@ static int mp_beacon_parse(const char *text, MpBeacon *b)
     b->password = f[8][0] == '1';
     if (k > 9)
         memcpy(b->name, f[9], len[9]);
-    for (i = 0; b->host[i]; i++)
-        if ((unsigned char)b->host[i] < 32)
-            return 0;
+    for (i = 5; i < k && i < 10; i++) {   /* no control character in any text field */
+        size_t c;
+        for (c = 0; c < len[i]; c++)
+            if ((unsigned char)f[i][c] < 32 || (unsigned char)f[i][c] == 127)
+                return 0;
+    }
     return 1;
 }
 
