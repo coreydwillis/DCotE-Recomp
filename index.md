@@ -16,7 +16,7 @@ description: "Native macOS and Linux static recompilation of Call of Cthulhu: Da
   </p>
   <div class="hero-actions">
     <a class="btn btn-primary" href="{{ site.launcher_site }}">Download via DCoTE Launcher</a>
-    <a class="btn btn-secondary" href="{{ '/CoC-Recomp/STATUS.html' | relative_url }}">Compatibility Status</a>
+    <a class="btn btn-secondary" href="{{ '/CoC-Recomp/STATUS.html' | relative_url }}#coverage-at-a-glance">Compatibility Status</a>
   </div>
 </div>
 
@@ -39,9 +39,9 @@ description: "Native macOS and Linux static recompilation of Call of Cthulhu: Da
 ## Documentation
 
 <div class="card-grid">
-  <a class="card" href="{{ '/CoC-Recomp/STATUS.html' | relative_url }}">
+  <a class="card" href="{{ '/CoC-Recomp/STATUS.html' | relative_url }}#coverage-at-a-glance">
     <h3>Status &amp; Compatibility</h3>
-    <p>Current recompilation coverage, verified enhancements, and Linux/macOS notes.</p>
+    <p>Coverage by game area, with measured results and links to the underlying checks.</p>
   </a>
   <a class="card" href="{{ '/CoC-Recomp/MTSR/INTEGRATION.html' | relative_url }}">
     <h3>MTSR Integration</h3>
