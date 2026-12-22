@@ -2,6 +2,32 @@
 
 This file records each step of the port. Each section states what was verified and what was not verified.
 
+## Coverage at a glance
+
+| Game area | Measured coverage | Evidence |
+| --- | --- | --- |
+| Native builds | **2 / 2 target platforms (100%)** | [macOS build and packaging](https://github.com/coreydwillis/DCotE-Recomp/actions/runs/50831682164) and [Linux build and smoke test](https://github.com/coreydwillis/DCotE-Recomp/actions/runs/50831682036), both at `5fbbbfe`. |
+| Static conversion smoke test | **17 / 17 discovered entries emitted (100%)** | The Linux CI fixture was converted and run. See the [Linux job](https://github.com/coreydwillis/DCotE-Recomp/actions/runs/50831682036). |
+| Full game executable | **Percentage pending** | A conversion log for the supported GOG executable can supply a discovered-entry percentage. Counts for the test fixture do not carry over to the game. |
+| Windows API compatibility | **216 import slots from 12 DLLs** | Counted in the PE import directory of the SHA-256-verified GOG executable. Runtime implementation and behavior coverage are pending measurement. |
+| Graphics and textures | **138 / 138 textures loaded (100%)** | The documented D3DX host test loaded the game's DDS, TGA, and BMP test set. In-game rendering and effects have [separate checks](#2026-11-19-native-metal-renderer). |
+| Campaign and level loading | Intro, menu, new game, asylum cutscene, and `01_HOUSE` load observed | The [headless session](#2026-11-20-headless-runs-x87-corrections-first-level) did not exercise player input in `01_HOUSE` or later chapters. Campaign completion percentage is pending a chapter-by-chapter playthrough record. |
+| Audio and video | Intro video decoding and first-level HRTF signal observed | See [headless startup](#2026-11-20-headless-runs-x87-corrections-first-level) and [headphone audio](#2026-11-20-unofficial-patch-17-texture-lod-bias-retina-resolution-mac-menus-and-icon-headphone-audio). Full-game playback coverage is pending. |
+| Input, UI, and settings | Headless menu input and settings loading exercised | See [headless startup](#2026-11-20-headless-runs-x87-corrections-first-level) and the [settings checks](#2026-11-20-menu-layout-subtitle-size-in-video-ambient-occlusion-strength-hdr-colors). Controller, save/load and UI coverage percentages are pending. |
+| Multiplayer | LAN discovery and shared journal are tracked in the current implementation | The [implementation update](https://github.com/coreydwillis/DCotE-Recomp/pull/68) records the feature scope. Campaign multiplayer coverage is pending a verified session matrix. |
+
+Each percentage applies to the named test set or target list. There is no aggregate game percentage because the project does not yet have a complete inventory of functions, levels, and runtime behavior.
+
+### Measure a game conversion
+
+After the launcher performs a fresh conversion with the supported GOG build, run this from the repository root against its `convert.log`:
+
+```sh
+python3 .github/scripts/recomp_coverage.py /path/to/convert.log
+```
+
+The report divides emitted function entries by the starts discovered in that run. This measures code emission over the translator's discovered set. Discovery can miss code, and the emitted entries can still contain unsupported operations. Check the conversion log's `UNSUPPORTED:` line and the runtime log for untranslated calls. The native count is the number of configured replacements, and the import count is the number of PE slots. Record the platform, source commit, and game executable SHA-256 when publishing a measurement.
+
 ## 2026-11-19: Build and packaging
 
 Supported executable: `Engine/CoCMainWin32.exe` from the GOG release (product 1189711155).
