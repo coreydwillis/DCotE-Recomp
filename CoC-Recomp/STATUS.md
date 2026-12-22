@@ -26,7 +26,7 @@ After the launcher performs a fresh conversion with the supported GOG build, run
 python3 .github/scripts/recomp_coverage.py /path/to/convert.log
 ```
 
-The report divides emitted function entries by the starts discovered in that run. This measures code emission over the translator's discovered set. Discovery can miss code, and the emitted entries can still contain unsupported operations. Check the conversion log's `UNSUPPORTED:` line and the runtime log for untranslated calls. The native count is the number of configured replacements, and the import count is the number of PE slots. Record the platform, source commit, and game executable SHA-256 when publishing a measurement.
+The tool accepts the launcher’s C translator log and output from the standalone Win32 Python translator. The report divides emitted function entries by the starts discovered in that run. This measures code emission over the translator's discovered set. Discovery can miss code, and the emitted entries can still contain unsupported operations. Check the conversion log's `UNSUPPORTED:` line and the runtime log for untranslated calls. The native count is the number of configured replacements, and the import count is the number of PE slots. Record the platform, source commit, and game executable SHA-256 when publishing a measurement.
 
 ## 2026-11-19: Build and packaging
 
