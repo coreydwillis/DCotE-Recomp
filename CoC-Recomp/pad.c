@@ -163,6 +163,11 @@ static void open_first_pad(void) {
 }
 static int start(void) {
     if (sdl_state == 0) {
+        if (!SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1")) {
+            rt_log("[pad] SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS) failed: %s; controllers are not available", SDL_GetError());
+            sdl_state = -1;
+            return 0;
+        }
         sdl_state = SDL_Init(SDL_INIT_GAMEPAD) ? 1 : -1;
         if (sdl_state == 1) SDL_SetGamepadEventsEnabled(false);   // the state is read directly; no event queue
         else rt_log("[pad] SDL_Init(SDL_INIT_GAMEPAD) failed: %s; controllers are not available", SDL_GetError());
