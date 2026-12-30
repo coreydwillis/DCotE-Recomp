@@ -835,6 +835,10 @@ static void mp_directory_said(MpNet *n, const char *text, uint32_t now)
                !strcmp(cmd, "UPDATE_REQUIRED") || !strcmp(cmd, "ERROR")) {
         if (!strcmp(cmd, "INVALID_NAME") && n->cfg.role == MP_HOST)
             n->host_secret[0] = 0;
+        if ((!strcmp(cmd, "ROOM_CLOSED") || !strcmp(cmd, "UPDATE_REQUIRED")) && n->cfg.role == MP_HOST) {
+            n->registered = 0;
+            n->host_secret[0] = 0;
+        }
         if (!n->error[0] || strncmp(n->error, "PsyNet", 6))
             mp_say(n, "the PsyNet directory refused: %s %s", cmd, rest);
         snprintf(n->error, sizeof n->error, "PsyNet: %s", cmd);
