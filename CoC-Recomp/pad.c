@@ -178,15 +178,29 @@ static int start(void) {
 static int down(SDL_GamepadButton b) { return (now_buttons >> b) & 1; }
 static int pressed(SDL_GamepadButton b) { return (now_buttons & ~prev_buttons) >> b & 1; }
 static double axis(SDL_GamepadAxis a) { double v = SDL_GetGamepadAxis(pad, a); return v < 0 ? v / 32768.0 : v / 32767.0; }
+static double pad_deadzone(void) {
+    int p = coc_cfg.pad_deadzone;
+    if (p < 5) p = 5;
+    if (p > 60) p = 60;
+    return p / 100.0;
+}
+static double pad_curve(void) {
+    int p = coc_cfg.pad_curve;
+    if (p < 100) p = 100;
+    if (p > 300) p = 300;
+    return p / 100.0;
+}
 // the strength after the dead zone and the curve, 0 to 1, and the direction
 static double shape(double x, double y, double *nx, double *ny) {
+    double dz = pad_deadzone(), cv = pad_curve();
     double m = sqrt(x * x + y * y);
-    if (m < DEADZONE) { *nx = *ny = 0; return 0; }
+    if (m < dz) { *nx = *ny = 0; return 0; }
     *nx = x / m; *ny = y / m;
-    return pow(((m > 1 ? 1 : m) - DEADZONE) / (1 - DEADZONE), CURVE);
+    return pow(((m > 1 ? 1 : m) - dz) / (1 - dz), cv);
 }
 
 static void walk_and_lean(double lx, double ly) {
+    double dz = pad_deadzone();
     float lean = 0.0f, dir_x = 1.0f, dir_y = 1.0f;
     double speed = 1.0;
     int dir_on = 0;
@@ -194,17 +208,17 @@ static void walk_and_lean(double lx, double ly) {
     else if (pressed(SDL_GAMEPAD_BUTTON_LEFT_STICK)) lean_mode = !lean_mode;
     if (lean_mode) {
         double side = fabs(lx);
-        if (side > DEADZONE) {
-            double tilt = (side - DEADZONE) / (1.0 - DEADZONE);
+        if (side > dz) {
+            double tilt = (side - dz) / (1.0 - dz);
             lean = (float)(lx < 0 ? -tilt : tilt);
             hold(lx < 0 ? T_LEANL : T_LEANR);
         }
         lx = 0.0;
     }
     double m = sqrt(lx * lx + ly * ly);
-    if (m >= DEADZONE) {
+    if (m >= dz) {
         // The speed follows the tilt. The circle of the stick becomes a square, so a full diagonal is as fast as two keys.
-        double f = ((m > 1 ? 1 : m) - DEADZONE) / (1 - DEADZONE), nx = fabs(lx / m), ny = fabs(ly / m), big = nx > ny ? nx : ny;
+        double f = ((m > 1 ? 1 : m) - dz) / (1.0 - dz), nx = fabs(lx / m), ny = fabs(ly / m), big = nx > ny ? nx : ny;
         double fx = nx / big * f, fy = ny / big * f;
         if (fx < fy * SNAP) fx = 0;
         else if (fy < fx * SNAP) fy = 0;
@@ -254,9 +268,21 @@ static void menu(uint32_t now) {
     else if (view_inventory && down(SDL_GAMEPAD_BUTTON_BACK)) hold(T_INVENTORY);
     if (down(SDL_GAMEPAD_BUTTON_SOUTH)) { if (menu_keys) keys[DIK_RETURN] = 1; else buttons |= 1; }
 }
+static uint16_t scale_rumble(uint16_t v, int pct) {
+    if (pct <= 0) return 0;
+    uint32_t s = ((uint32_t)v * (uint32_t)pct + 50u) / 100u;
+    return s > 0xFFFFu ? 0xFFFFu : (uint16_t)s;
+}
 static void rumble(uint32_t now) {
     uint16_t low = 0, high = 0;
-    if (coc_cfg.pad_rumble && coc_in_play()) coc_rumble(&low, &high);
+    if (coc_cfg.pad_rumble && coc_in_play()) {
+        coc_rumble(&low, &high);
+        int pct = coc_cfg.pad_rumble_strength;
+        if (pct < 0) pct = 0;
+        if (pct > 200) pct = 200;
+        low = scale_rumble(low, pct);
+        high = scale_rumble(high, pct);
+    }
     if (low == rumble_low && high == rumble_high && (!(low | high) || now - rumble_ms < 100)) return;
     rumble_low = low; rumble_high = high; rumble_ms = now;
     SDL_RumbleGamepad(pad, low, high, low | high ? 250 : 0);

@@ -32,6 +32,7 @@ typedef struct CocCfg {
     int32_t modern_mouse;
     int32_t sensitivity;            // hundredths (200: 2.00, the scale of Counter-Strike)
     int32_t pad, pad_look, pad_invert, pad_rumble, pad_lean;   // pad_look: degrees per second
+    int32_t pad_deadzone, pad_curve, pad_rumble_strength;      // percent (15, 100, 100)
     // game
     int32_t language;               // 0 English, 1 German, 2 French
     int32_t czech;                  // 1: the voices of the Czech dub, from mods/.VoicePacks/Czech
