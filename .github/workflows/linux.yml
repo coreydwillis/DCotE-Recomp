@@ -34,6 +34,12 @@ jobs:
       - name: Test the gyro maths
         working-directory: .
         run: cc -std=c99 -Wall -Wextra -Werror -o /tmp/gyro_test .github/scripts/gyro_test.c -lm && /tmp/gyro_test
+      - name: Test the pad bindings
+        working-directory: .
+        run: cc -std=c99 -Wall -Wextra -Werror -o /tmp/pad_bindings_test .github/scripts/pad_bindings_test.c -lm && /tmp/pad_bindings_test
+      - name: Test the touchpad
+        working-directory: .
+        run: cc -std=c99 -Wall -Wextra -Werror -o /tmp/touchpad_test .github/scripts/touchpad_test.c -lm && /tmp/touchpad_test
       - name: Tools
         timeout-minutes: 12
         run: |

@@ -13,7 +13,7 @@
 //   Back            Inventory
 //   Gyro (option)   a controller with a gyroscope (DualShock 4, DualSense): tilt to lean, or turn to aim; see gyro.h
 //   Start           Escape (pause menu, back in menus)
-// The actions are those of pad_buttons below. In menus the sticks move the pointer, the D-pad gives the arrow keys, and
+// The actions are those of act_text in play(). In menus the sticks move the pointer, the D-pad gives the arrow keys, and
 // A is Return after the D-pad and a click after the pointer.
 //
 // Key configuration: Options/Configuration.Data of the game (its first 32-bit value is the file size; the table
@@ -24,6 +24,8 @@
 #include "rt_enh.h"
 #include "fixes.h"
 #include "gyro.h"
+#include "pad_bindings.h"
+#include "touchpad_buttons.h"
 #include <SDL3/SDL.h>
 #include <math.h>
 #include <string.h>
@@ -47,12 +49,6 @@ enum { T_FWD = 400, T_BACK = 401, T_LEFT = 402, T_RIGHT = 403, T_AIM = 411, T_FI
 #define SNAP       0.27          // straight ahead or sideways within 15 degrees
 #define POLL_NS    4000000       // at most one update for each 4 ms
 
-static const struct { SDL_GamepadButton button; int text; } pad_buttons[] = {
-    {SDL_GAMEPAD_BUTTON_SOUTH, 418}, {SDL_GAMEPAD_BUTTON_EAST, 410}, {SDL_GAMEPAD_BUTTON_WEST, 424}, {SDL_GAMEPAD_BUTTON_NORTH, 408},
-    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, 585}, {SDL_GAMEPAD_BUTTON_BACK, T_INVENTORY}, {SDL_GAMEPAD_BUTTON_RIGHT_STICK, 526},
-    {SDL_GAMEPAD_BUTTON_DPAD_UP, 566}, {SDL_GAMEPAD_BUTTON_DPAD_DOWN, 605}, {SDL_GAMEPAD_BUTTON_DPAD_LEFT, T_LEANL},
-    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, T_LEANR},
-};
 static const int weapon_texts[8] = {600, 601, 599, 597, 598, 603, 602, 604};   // the slots 1 to 8
 
 static struct { uint8_t set, dev; uint32_t code; } binds[MAX_TEXT];
@@ -65,6 +61,18 @@ static int has_motion, motion_on, motion_logged, motion_fail_logged;   // the op
 static uint8_t keys[256], held[256];
 static int buttons, held_buttons;
 static uint32_t now_buttons, prev_buttons;
+static TouchpadButtons touch;
+// The buttons that can be rebound, in the order of PAD_BTN_, and the game action (its text id) of each PAD_ACT_
+static const SDL_GamepadButton bind_button[PAD_BTN_COUNT] = {
+    SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH,
+    SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_STICK, SDL_GAMEPAD_BUTTON_BACK,
+    SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT};
+// the buttons a touchpad half can be, in the order of TOUCHPAD_ACT_
+static const SDL_GamepadButton touchpad_button[TOUCHPAD_ACT_COUNT] = {
+    SDL_GAMEPAD_BUTTON_INVALID, SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST,
+    SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,
+    SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK, SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN,
+    SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT};
 static double move_x, move_y;
 static int lean_mode, menu_keys, weapon_slot, pulse_text, view_inventory;
 static uint32_t pulse_until, view_pressed, menu_dpad, menu_pulse_end, menu_next_pulse, rumble_ms;
@@ -188,6 +196,15 @@ static int start(void) {
 
 static int down(SDL_GamepadButton b) { return (now_buttons >> b) & 1; }
 static int pressed(SDL_GamepadButton b) { return (now_buttons & ~prev_buttons) >> b & 1; }
+// whether a button that is set to the action is down, or has just gone down
+static int act_down(int act) {
+    for (int i = 0; i < PAD_BTN_COUNT; i++) if (pad_bindings_clean(i, coc_cfg.pad_bind[i]) == act && down(bind_button[i])) return 1;
+    return 0;
+}
+static int act_pressed(int act) {
+    for (int i = 0; i < PAD_BTN_COUNT; i++) if (pad_bindings_clean(i, coc_cfg.pad_bind[i]) == act && pressed(bind_button[i])) return 1;
+    return 0;
+}
 static double axis(SDL_GamepadAxis a) { double v = SDL_GetGamepadAxis(pad, a); return v < 0 ? v / 32768.0 : v / 32767.0; }
 static double pad_deadzone(void) {
     int p = coc_cfg.pad_deadzone;
@@ -251,15 +268,17 @@ static void walk_and_lean(double lx, double ly) {
     coc_walk(dir_on, dir_x, dir_y, speed);
 }
 static void play(uint32_t now) {
-    for (size_t i = 0; i < sizeof pad_buttons / sizeof pad_buttons[0]; i++) {
-        if (pressed(pad_buttons[i].button)) press(pad_buttons[i].text);
-        else if (down(pad_buttons[i].button)) hold(pad_buttons[i].text);
+    static const int act_text[PAD_ACT_COUNT] = {0, 418, 410, 424, 408, 585, T_INVENTORY, 526, 566, 605, T_LEANL, T_LEANR, 0};
+    for (int i = 0; i < PAD_BTN_COUNT; i++) {
+        int text = act_text[pad_bindings_clean(i, coc_cfg.pad_bind[i])];
+        if (pressed(bind_button[i])) press(text);
+        else if (down(bind_button[i])) hold(text);
     }
-    if (pressed(SDL_GAMEPAD_BUTTON_BACK)) { view_inventory = 1; view_pressed = now; }
+    if (act_pressed(PAD_ACT_INVENTORY)) { view_inventory = 1; view_pressed = now; }
     else if (now - view_pressed > 1000) view_inventory = 0;
     if (axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0.35) hold(T_AIM);
     if (axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.35) hold(T_FIRE);
-    if (pressed(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) {       // the key of the next slot; the game skips an empty slot
+    if (act_pressed(PAD_ACT_NEXT_SLOT)) {                   // the key of the next slot; the game skips an empty slot
         weapon_slot = (weapon_slot + 1) % 8;
         pulse_text = weapon_texts[weapon_slot];
         pulse_until = now + 120;
@@ -279,8 +298,8 @@ static void menu(uint32_t now) {
         menu_keys = 1;
     }
     menu_dpad = dpad;
-    if (view_inventory && pressed(SDL_GAMEPAD_BUTTON_BACK)) press(T_INVENTORY);   // it opened the inventory, so it closes it
-    else if (view_inventory && down(SDL_GAMEPAD_BUTTON_BACK)) hold(T_INVENTORY);
+    if (view_inventory && act_pressed(PAD_ACT_INVENTORY)) press(T_INVENTORY);   // it opened the inventory, so it closes it
+    else if (view_inventory && act_down(PAD_ACT_INVENTORY)) hold(T_INVENTORY);
     if (down(SDL_GAMEPAD_BUTTON_SOUTH)) { if (menu_keys) keys[DIK_RETURN] = 1; else buttons |= 1; }
 }
 static uint16_t scale_rumble(uint16_t v, int pct) {
@@ -320,6 +339,14 @@ void coc_pad_poll(void) {
 
     now_buttons = 0;
     for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT && b < 32; b++) if (SDL_GetGamepadButton(pad, (SDL_GamepadButton)b)) now_buttons |= 1u << b;
+    if (coc_cfg.pad_touchpad == 1 && SDL_GetNumGamepadTouchpads(pad) > 0) {    // a click on a half of the touchpad is a button
+        bool finger = false;
+        float fx = 0, fy = 0, fp = 0;
+        if (!SDL_GetGamepadTouchpadFinger(pad, 0, 0, &finger, &fx, &fy, &fp)) finger = false;
+        int side = touchpad_buttons_update(&touch, SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_TOUCHPAD), finger, (int)(fx * (TOUCHPAD_WIDTH - 1)));
+        int act = side == TOUCHPAD_LEFT ? coc_cfg.pad_touchpad_left : side == TOUCHPAD_RIGHT ? coc_cfg.pad_touchpad_right : 0;
+        if (act > 0 && act < TOUCHPAD_ACT_COUNT) now_buttons |= 1u << touchpad_button[act];
+    } else touchpad_buttons_reset(&touch);
     if (has_motion && (coc_cfg.pad_gyro != 0) != motion_on) {     // the reports cost battery on a wireless pad, so only while it's used
         int want = coc_cfg.pad_gyro != 0;
         bool g = SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, want);      // both, whatever the first one does
