@@ -25,23 +25,41 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Check the runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MACOS_RUN: ${{ inputs.macos_run }}
+          LINUX_RUN: ${{ inputs.linux_run }}
+        run: |
+          for run in "$MACOS_RUN" "$LINUX_RUN"; do
+            case "$run" in ''|*[!0-9]*) echo "a run id is a number"; exit 1;; esac
+            info=$(gh run view "$run" --json conclusion,headBranch,event,headSha -q '[.conclusion,.headBranch,.event,.headSha]|@tsv')
+            set -- $info
+            [ "$1" = success ] && [ "$2" = main ] && [ "$3" = push ] || { echo "run $run is not a successful push to main"; exit 1; }
+            echo "$4" >> shas
+          done
+          [ "$(sort -u shas | wc -l)" = 1 ] || { echo "the runs are of different commits"; exit 1; }
       - name: Download the builds
         env:
           GH_TOKEN: ${{ github.token }}
+          MACOS_RUN: ${{ inputs.macos_run }}
+          LINUX_RUN: ${{ inputs.linux_run }}
         run: |
-          gh run download "${{ inputs.macos_run }}" -D dl/mac
-          gh run download "${{ inputs.linux_run }}" -D dl/linux
+          gh run download "$MACOS_RUN" -D dl/mac
+          gh run download "$LINUX_RUN" -D dl/linux
           find dl -type f
       - name: Publish the pre-release
         env:
           GH_TOKEN: ${{ github.token }}
+          NOTES_FILE: ${{ inputs.notes_file }}
         run: |
           jq_field() { sed -n "s/^ *\"$2\": \"\(.*\)\",*$/\1/p" "$1"; }
           macjson=$(find dl/mac -name recomp.json); linjson=$(find dl/linux -name recomp-linux.json)
           version=$(jq_field "$macjson" version); commit=$(jq_field "$macjson" commit)
+          [ "$commit" = "$(head -1 shas)" ] || { echo "the builds are not of the commit of the runs"; exit 1; }
           [ -n "$version" ] && [ "$version" = "$(jq_field "$linjson" version)" ] && [ "$commit" = "$(jq_field "$linjson" commit)" ] || { echo "the runs are not builds of one version and commit"; exit 1; }
           mac=$(find dl/mac -name "DCoTE_Recomp_${version}_macOS.zip")
           lin=$(find dl/linux -name "DCoTE_Recomp_${version}_Linux_x86_64.tar.zst")
           [ -n "$mac" ] && [ -n "$lin" ] || { echo "the archives of $version are missing"; exit 1; }
-          gh release create "$version" --prerelease --target "$commit" --title "$version" --notes-file "${{ inputs.notes_file }}" \
+          gh release create "$version" --prerelease --target "$commit" --title "$version" --notes-file "$NOTES_FILE" \
             "$mac" "$lin" "$macjson" "$linjson"
