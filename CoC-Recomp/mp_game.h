@@ -687,12 +687,26 @@ static int mpg_coop_save_now(void)
     return 1;
 }
 
+static int mpg_level_name_ok(const char *name);
+
+static int mpg_coop_fact_valid(int type, const char *key, int32_t value)
+{
+    if (type < MP_W_DEAD || type > MP_W_LAST || !key || !key[0])
+        return 0;
+    if ((type == MP_W_LOCK && value != 0 && value != 1) ||
+        ((type == MP_W_ITEM || type == MP_W_SPENT || type == MP_W_TAKEN) && value != 1) ||
+        ((type == MP_W_GATE || type == MP_W_LEVEL) && (value < 1 || value > MP_MAX_PLAYERS)) ||
+        (type == MP_W_HURT && value < 0))
+        return 0;
+    return 1;
+}
+
 static int mpg_coop_load_on_start(void)
 {
     MpCoopSaveData data;
     char path[600];
     const char *dir;
-    int i, loaded = 0;
+    int i, loaded = 0, skipped = 0;
     if (!mpg.on || mpg.coop_loaded || mpg.net.cfg.role != MP_HOST || mpg.net.cfg.mode != MP_MODE_COOP ||
         !mp_coop_valid_slot(mpg.coop_slot))
         return 0;
@@ -704,28 +718,27 @@ static int mpg_coop_load_on_start(void)
         return 0;
     if (!mp_coop_save_load(&data, path))
         return 0;
-    if (data.level[0]) {
-        int ok = 1, k;
-        for (k = 0; data.level[k]; k++)
-            if (!((data.level[k] >= 'A' && data.level[k] <= 'Z') ||
-                  (data.level[k] >= '0' && data.level[k] <= '9') || data.level[k] == '_'))
-                ok = 0;
-        if (ok) {
-            size_t len = strlen(data.level);
-            if (len < sizeof mpg.net.cfg.level)
-                memcpy(mpg.net.cfg.level, data.level, len + 1);
-        }
+    if (data.level[0] && mpg_level_name_ok(data.level)) {
+        size_t len = strlen(data.level);
+        if (len < sizeof mpg.net.cfg.level)
+            memcpy(mpg.net.cfg.level, data.level, len + 1);
     }
     if (data.difficulty >= 1 && data.difficulty <= 4)
         mpg.net.cfg.difficulty = data.difficulty;
     mpg.net.cfg.friendly_fire = data.friendly_fire ? 1 : 0;
     mpg.net.cfg.coop_enemies = data.coop_enemies ? 1 : 0;
     for (i = 0; i < data.fact_count; i++) {
-        if (!mp_coop_fact_is_transient(data.facts[i].type)) {
-            mp_world_set(&mpg.net, data.facts[i].type, data.facts[i].key, data.facts[i].value);
-            loaded++;
+        if (mp_coop_fact_is_transient(data.facts[i].type))
+            continue;
+        if (!mpg_coop_fact_valid(data.facts[i].type, data.facts[i].key, data.facts[i].value)) {
+            skipped++;
+            continue;
         }
+        mp_world_set(&mpg.net, data.facts[i].type, data.facts[i].key, data.facts[i].value);
+        loaded++;
     }
+    if (skipped > 0)
+        mpg_say("co-op save: skipped %d invalid facts in slot %d", skipped, mpg.coop_slot);
     mpg_say("co-op save: loaded slot %d (%d facts, level %s)", mpg.coop_slot, loaded, data.level);
     return loaded;
 }
@@ -972,9 +985,14 @@ static void mpg_level_begins(void)
         next[sizeof next - 1] = 0;
         if (!mpg_level_name_ok(next))
             next[0] = 0;
-        if (strcmp(next, mpg.level_now))
-            mpg_say(next[0] ? "in level %s" : "in a level with a name this code doesn't take%s", next);
-        snprintf(mpg.level_now, sizeof mpg.level_now, "%s", next);
+        {
+            int changed = strcmp(next, mpg.level_now) != 0;
+            if (changed)
+                mpg_say(next[0] ? "in level %s" : "in a level with a name this code doesn't take%s", next);
+            snprintf(mpg.level_now, sizeof mpg.level_now, "%s", next);
+            if (changed && next[0])
+                mpg_coop_save_now();
+        }
         return;
     }
     if (mpg.level_changed && !files && mpg.level_now[0]) {
