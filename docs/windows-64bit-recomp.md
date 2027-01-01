@@ -32,12 +32,12 @@ The Linux backend (`Recomp-Framework/win32/linux/`) is much closer to a Windows 
 
 | Area | Current Implementation | Windows x64 Port Work |
 |------|------------------------|-----------------------|
-| **Guest Memory** | `mmap` / `mprotect` (`rt32.c`) | Replace with `VirtualAlloc(MEM_RESERVE, PAGE_NOACCESS)` / `VirtualProtect` |
+| **Guest Memory** | `mmap` / `mprotect` (`rt32.c`) | Replace with `VirtualAlloc(MEM_RESERVE, PAGE_NOACCESS)` for the 4 GiB window, `VirtualAlloc(MEM_COMMIT)` for fresh pages, `VirtualFree(MEM_DECOMMIT)` / `MEM_RELEASE` on `gvm_free`, and `VirtualProtect` for protection changes |
 | **Exception Handling** | POSIX signals (`sigaction`) | Replace with `AddVectoredExceptionHandler` |
 | **Threads / Sync / Dynamic Loading** | `pthread`, `dlopen` (`-ldl -lpthread`) | Use MinGW-w64 `winpthreads` or native Win32 threads + `LoadLibrary` / `GetProcAddress` |
-| **Window & Input** | `linux/host_sdl.c` (SDL3) | Reusable directly with Windows SDL3 build |
-| **Audio** | `linux/audio_sdl.c` (SDL3) | Reusable directly with Windows SDL3 build |
-| **Graphics (D3D9)** | `linux/d3d9_linux.h` + `dxvk.mk` (DXVK on Vulkan) | Either DXVK-native/Vulkan on Windows, or a host D3D9/D3D11 wrapper |
+| **Window & Input** | `linux/host_sdl.c` (SDL3) | Partially reusable, but relies on POSIX/Apple compatibility helpers (`pthread`, `clock_gettime_nsec_np`) and POSIX timing APIs in the D3D9 path; needs a Windows compat layer or native replacements |
+| **Audio** | `linux/audio_sdl.c` (SDL3) | Reusable with a Windows SDL3 build and any needed threading/timing shims |
+| **Graphics (D3D9)** | `linux/d3d9_linux.h` + `dxvk.mk` (DXVK on Vulkan) | Either DXVK-native/Vulkan on Windows, or a host D3D9/D3D11 wrapper; `d3d9_bridge.cpp` also needs `.dll` loading paths instead of hard-coded `.so`/`.dylib` paths |
 | **Media / Conversion** | FFmpeg (`ffmpeg.mk`), Capstone (`capstone.mk`), LLVM (`llvm.mk`) | Build or bundle Windows x64 binaries (MSYS2/Clang targeting `x86_64-w64-mingw32`) |
 | **Game Mods & Plugins** | `CoC-Recomp/*.c` (no `.asi` loader) | Existing 32-bit `.asi` plugins (`CoCHD.asi`) cannot run directly inside a 64-bit recomp; features must live in `CoC-Recomp/` |
 | **Symbol Exports** | `-rdynamic` (ELF) | Needs explicit `.def` / `__declspec(dllexport)` import library so converted game code can resolve runtime symbols on Windows |
@@ -48,7 +48,7 @@ The Linux backend (`Recomp-Framework/win32/linux/`) is much closer to a Windows 
 |--------|----------------------------------|---------------------------|
 | **Windows 11 x64 today** | Works natively via WoW64 | Works natively |
 | **If 32-bit x86 WoW64 is removed** | Stops working | Continues working |
-| **Windows on ARM64** | Requires x86 emulation | Can target ARM64 natively |
+| **Windows on ARM64** | Requires x86 emulation | Runs under x64 emulation unless a separate native ARM64 build, toolchain, and packaging target is added |
 | **Host RAM >4 GB (caches/textures/GPU)** | Limited to 32-bit address space | Unrestricted |
 | **Guest heap >4 GB** | No (32-bit pointers) | No (32-bit guest window at `GUEST_BASE`) |
 | **Existing `.asi` mod compatibility** | Full | None (features ported to `CoC-Recomp/`) |
@@ -56,7 +56,8 @@ The Linux backend (`Recomp-Framework/win32/linux/`) is much closer to a Windows 
 
 ## Suggested Next Steps (if pursued later)
 
-1. Prototype compiling `Recomp-Framework/win32/` with `clang` targeting `x86_64-w64-mingw32` against a minimal test PE32 (matching `.github/workflows/linux.yml`'s `run` test).
-2. Add a small `win32_host` shim covering `VirtualAlloc`/`VirtualProtect`, `AddVectoredExceptionHandler`, and symbol export.
-3. Reuse `host_sdl.c` and `audio_sdl.c` with Windows SDL3, then evaluate DXVK/Vulkan vs. native D3D9 for `d3d9_bridge.cpp`.
-4. Only add an optional Windows x64 target to `DCotE-Launcher` once the proof-of-concept runs cleanly and matches Linux/macOS feature parity.
+1. Split host-specific seams before compiling on Windows (`rt32.c` includes `mach-o/dyld.h` and calls `_NSGetExecutablePath` and `rt_cocoa_run`; `d3d9_bridge.cpp` uses POSIX loader/file APIs and hard-coded `.so`/`.dylib` paths).
+2. Prototype compiling `Recomp-Framework/win32/` with `clang` targeting `x86_64-w64-mingw32` against a minimal test PE32 (matching `.github/workflows/linux.yml`'s `run` test).
+3. Add a `win32_host` compatibility shim covering `VirtualAlloc` (`MEM_RESERVE`/`MEM_COMMIT`), `VirtualFree` (`MEM_DECOMMIT`/`MEM_RELEASE`), `VirtualProtect`, `AddVectoredExceptionHandler`, timing/threading shims, and `.def`/export symbols.
+4. Port `host_sdl.c` and `audio_sdl.c` onto that shim with Windows SDL3, then evaluate DXVK/Vulkan vs. native D3D9 for `d3d9_bridge.cpp`.
+5. Only add an optional Windows x64 target to `DCotE-Launcher` once the proof-of-concept runs cleanly and matches Linux/macOS feature parity.
