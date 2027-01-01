@@ -61,7 +61,7 @@ static struct timespec binds_mtime;
 static int sdl_state;            // 0 not started, 1 running, -1 SDL_Init failed
 static SDL_Gamepad *pad;
 static Gyro motion;
-static int has_motion, motion_logged;   // the open controller has a gyroscope and an accelerometer
+static int has_motion, motion_on, motion_logged;   // the open controller has a gyroscope and an accelerometer; their reports are on
 static uint8_t keys[256], held[256];
 static int buttons, held_buttons;
 static uint32_t now_buttons, prev_buttons;
@@ -151,7 +151,7 @@ static void rest(void) {
     apply(0, 0);
 }
 static void close_pad(void) {
-    if (pad) { SDL_CloseGamepad(pad); pad = NULL; has_motion = 0; gyro_reset(&motion); rest(); }
+    if (pad) { SDL_CloseGamepad(pad); pad = NULL; has_motion = motion_on = 0; gyro_reset(&motion); rest(); }
 }
 static void open_first_pad(void) {
     int n = 0;
@@ -162,8 +162,8 @@ static void open_first_pad(void) {
         if (!pad) rt_log("[pad] SDL_OpenGamepad failed: %s", SDL_GetError());
         else {
             rt_log("[pad] controller connected: %s", SDL_GetGamepadName(pad) ? SDL_GetGamepadName(pad) : "(no name)");
-            has_motion = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL) &&
-                         SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, true);
+            has_motion = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL);
+            motion_on = 0;   // the sensors are switched on only while a gyro mode is chosen (coc_pad_poll)
             gyro_reset(&motion);
             motion_logged = 0;
             rt_log("[pad] gyro %s", has_motion ? "available" : "not available on this controller");
@@ -226,7 +226,7 @@ static void walk_and_lean(double lx, double ly) {
         }
         lx = 0.0;
     }
-    if (lean == 0.0f && coc_cfg.pad_gyro == 1 && has_motion) {      // gyro lean: tilt the controller sideways
+    if (lean == 0.0f && coc_cfg.pad_gyro == 1 && motion_on) {      // gyro lean: tilt the controller sideways
         double g = gyro_lean_amount(motion.roll_deg, coc_cfg.pad_gyro_sens / 100.0, coc_cfg.pad_gyro_invert);
         if (g != 0.0) { lean = (float)g; hold(g < 0 ? T_LEANL : T_LEANR); }
     }
@@ -320,7 +320,15 @@ void coc_pad_poll(void) {
 
     now_buttons = 0;
     for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT && b < 32; b++) if (SDL_GetGamepadButton(pad, (SDL_GamepadButton)b)) now_buttons |= 1u << b;
-    if (has_motion) {
+    if (has_motion && (coc_cfg.pad_gyro != 0) != motion_on) {     // the reports cost battery on a wireless pad, so only while it's used
+        int want = coc_cfg.pad_gyro != 0;
+        if (SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, want) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, want)) {
+            motion_on = want;
+            gyro_reset(&motion);
+            motion_logged = 0;
+        } else { rt_log("[pad] gyro: could not switch the sensors %s: %s", want ? "on" : "off", SDL_GetError()); has_motion = 0; }
+    }
+    if (has_motion && motion_on) {
         float gv[3], av[3];
         if (SDL_GetGamepadSensorData(pad, SDL_SENSOR_GYRO, gv, 3) && SDL_GetGamepadSensorData(pad, SDL_SENSOR_ACCEL, av, 3)) {
             gyro_update(&motion, gv, av, dt);
@@ -342,7 +350,7 @@ void coc_pad_poll(void) {
             move_x += turn * nx / per_count;
             move_y += turn * (coc_cfg.pad_invert != coc_inverts_mouse() ? ny : -ny) / per_count;
         }
-        if (has_motion) {
+        if (motion_on) {
             double gyaw = 0, gpitch = 0, gs = coc_cfg.pad_gyro_sens / 100.0;     // degrees turned right and up
             gyro_take(&motion, &gyaw, &gpitch);                                  // always, so a held-back turn can't jump later
             if ((coc_cfg.pad_gyro == 2 || (coc_cfg.pad_gyro == 3 && axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0.35)) && per_count > 0) {
