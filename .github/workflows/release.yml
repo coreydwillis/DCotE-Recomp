@@ -1,0 +1,46 @@
+name: Release
+
+# Attaches the builds of a commit of main to a GitHub pre-release. Run it by hand after raising VERSION:
+# give the run numbers of that commit's Build (macOS) and Linux workflow runs.
+on:
+  workflow_dispatch:
+    inputs:
+      macos_run:
+        description: Run id of the Build (macOS) workflow
+        required: true
+      linux_run:
+        description: Run id of the Linux workflow
+        required: true
+      notes_file:
+        description: Path of the release notes in the repository
+        required: true
+        default: RELEASE_NOTES.md
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "${{ inputs.macos_run }}" -D dl/mac
+          gh run download "${{ inputs.linux_run }}" -D dl/linux
+          find dl -type f
+      - name: Publish the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cat VERSION)
+          mac=$(find dl/mac -name "DCoTE_Recomp_${version}_macOS.zip")
+          lin=$(find dl/linux -name "DCoTE_Recomp_${version}_Linux_x86_64.tar.zst")
+          [ -n "$mac" ] && [ -n "$lin" ] || { echo "the runs are not builds of $version"; exit 1; }
+          grep -q "\"commit\": \"$(git rev-parse HEAD)\"" "$(dirname "$mac")/recomp.json" || { echo "the macOS build is not of this commit"; exit 1; }
+          grep -q "\"commit\": \"$(git rev-parse HEAD)\"" "$(dirname "$lin")/recomp-linux.json" || { echo "the Linux build is not of this commit"; exit 1; }
+          gh release create "$version" --prerelease --target "$GITHUB_SHA" --title "$version" --notes-file "${{ inputs.notes_file }}" \
+            "$mac" "$lin" "$(dirname "$mac")/recomp.json" "$(dirname "$lin")/recomp-linux.json"
