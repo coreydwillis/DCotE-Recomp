@@ -31,6 +31,9 @@ jobs:
       - name: Test coverage log parser
         working-directory: .
         run: python3 -B .github/scripts/test_recomp_coverage.py
+      - name: Test the gyro maths
+        working-directory: .
+        run: cc -std=c99 -Wall -Wextra -Werror -o /tmp/gyro_test .github/scripts/gyro_test.c -lm && /tmp/gyro_test
       - name: Tools
         timeout-minutes: 12
         run: |

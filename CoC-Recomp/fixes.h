@@ -33,6 +33,8 @@ typedef struct CocCfg {
     int32_t sensitivity;            // hundredths (200: 2.00, the scale of Counter-Strike)
     int32_t pad, pad_look, pad_invert, pad_rumble, pad_lean;   // pad_look: degrees per second
     int32_t pad_deadzone, pad_curve, pad_rumble_strength;      // percent (15, 100, 100)
+    int32_t pad_gyro;               // 0 off, 1 lean by tilting, 2 aim, 3 aim only while the left trigger is held
+    int32_t pad_gyro_sens, pad_gyro_invert;   // percent (100); 1: lean the other way
     // game
     int32_t language;               // 0 English, 1 German, 2 French
     int32_t czech;                  // 1: the voices of the Czech dub, from mods/.VoicePacks/Czech

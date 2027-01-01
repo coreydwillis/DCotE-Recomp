@@ -11,6 +11,7 @@
 //   Left stick      analog lean on and off (option)    Right stick     Sneak
 //   D-pad up, down  Skip Scene, Hide/Show Weapon       D-pad sides     Lean Left, Lean Right
 //   Back            Inventory
+//   Gyro (option)   a controller with a gyroscope (DualShock 4, DualSense): tilt to lean, or turn to aim; see gyro.h
 //   Start           Escape (pause menu, back in menus)
 // The actions are those of pad_buttons below. In menus the sticks move the pointer, the D-pad gives the arrow keys, and
 // A is Return after the D-pad and a click after the pointer.
@@ -22,6 +23,7 @@
 #include "rt32.h"
 #include "rt_enh.h"
 #include "fixes.h"
+#include "gyro.h"
 #include <SDL3/SDL.h>
 #include <math.h>
 #include <string.h>
@@ -58,6 +60,8 @@ static int binds_from = -1;      // 0: the game's table, 1: the player's file
 static struct timespec binds_mtime;
 static int sdl_state;            // 0 not started, 1 running, -1 SDL_Init failed
 static SDL_Gamepad *pad;
+static Gyro motion;
+static int has_motion, motion_logged;   // the open controller has a gyroscope and an accelerometer
 static uint8_t keys[256], held[256];
 static int buttons, held_buttons;
 static uint32_t now_buttons, prev_buttons;
@@ -147,7 +151,7 @@ static void rest(void) {
     apply(0, 0);
 }
 static void close_pad(void) {
-    if (pad) { SDL_CloseGamepad(pad); pad = NULL; rest(); }
+    if (pad) { SDL_CloseGamepad(pad); pad = NULL; has_motion = 0; gyro_reset(&motion); rest(); }
 }
 static void open_first_pad(void) {
     int n = 0;
@@ -156,7 +160,14 @@ static void open_first_pad(void) {
     for (int i = 0; i < n && !pad; i++) {
         pad = SDL_OpenGamepad(ids[i]);
         if (!pad) rt_log("[pad] SDL_OpenGamepad failed: %s", SDL_GetError());
-        else rt_log("[pad] controller connected: %s", SDL_GetGamepadName(pad) ? SDL_GetGamepadName(pad) : "(no name)");
+        else {
+            rt_log("[pad] controller connected: %s", SDL_GetGamepadName(pad) ? SDL_GetGamepadName(pad) : "(no name)");
+            has_motion = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL) &&
+                         SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, true);
+            gyro_reset(&motion);
+            motion_logged = 0;
+            rt_log("[pad] gyro %s", has_motion ? "available" : "not available on this controller");
+        }
     }
     SDL_free(ids);
     prev_buttons = ~0u;                                     // a button that is already down doesn't count
@@ -214,6 +225,10 @@ static void walk_and_lean(double lx, double ly) {
             hold(lx < 0 ? T_LEANL : T_LEANR);
         }
         lx = 0.0;
+    }
+    if (lean == 0.0f && coc_cfg.pad_gyro == 1 && has_motion) {      // gyro lean: tilt the controller sideways
+        double g = gyro_lean_amount(motion.roll_deg, coc_cfg.pad_gyro_sens / 100.0, coc_cfg.pad_gyro_invert);
+        if (g != 0.0) { lean = (float)g; hold(g < 0 ? T_LEANL : T_LEANR); }
     }
     double m = sqrt(lx * lx + ly * ly);
     if (m >= dz) {
@@ -305,6 +320,14 @@ void coc_pad_poll(void) {
 
     now_buttons = 0;
     for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT && b < 32; b++) if (SDL_GetGamepadButton(pad, (SDL_GamepadButton)b)) now_buttons |= 1u << b;
+    if (has_motion) {
+        float gv[3], av[3];
+        if (SDL_GetGamepadSensorData(pad, SDL_SENSOR_GYRO, gv, 3) && SDL_GetGamepadSensorData(pad, SDL_SENSOR_ACCEL, av, 3)) {
+            gyro_update(&motion, gv, av, dt);
+            if (coc_cfg.pad_gyro && !motion_logged) { motion_logged = 1; rt_log("[pad] gyro mode %d, first sample gyro %.3f %.3f %.3f accel %.2f %.2f %.2f", (int)coc_cfg.pad_gyro, gv[0], gv[1], gv[2], av[0], av[1], av[2]); }
+        }
+        if (!coc_cfg.pad_gyro || !coc_in_play()) { double y, p; gyro_take(&motion, &y, &p); }   // not used: drop it
+    }
     memset(keys, 0, sizeof keys);
     buttons = 0;
     if (down(SDL_GAMEPAD_BUTTON_START)) keys[DIK_ESCAPE] = 1;
@@ -318,6 +341,14 @@ void coc_pad_poll(void) {
         if (turn > 0 && per_count > 0) {
             move_x += turn * nx / per_count;
             move_y += turn * (coc_cfg.pad_invert != coc_inverts_mouse() ? ny : -ny) / per_count;
+        }
+        if (has_motion) {
+            double gyaw = 0, gpitch = 0, gs = coc_cfg.pad_gyro_sens / 100.0;     // degrees turned right and up
+            gyro_take(&motion, &gyaw, &gpitch);                                  // always, so a held-back turn can't jump later
+            if ((coc_cfg.pad_gyro == 2 || (coc_cfg.pad_gyro == 3 && axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0.35)) && per_count > 0) {
+                move_x += gyaw * M_PI / 180.0 * gs / per_count;
+                move_y += -gpitch * M_PI / 180.0 * gs * (coc_cfg.pad_invert != coc_inverts_mouse() ? -1 : 1) / per_count;
+            }
         }
         menu_dpad = 0;
     } else {
