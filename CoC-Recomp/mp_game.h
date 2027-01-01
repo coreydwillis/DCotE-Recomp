@@ -24,6 +24,8 @@
 #define DCOTE_MP_GAME_H
 
 #include "mp_net.h"
+#include "mp_coop_save.h"
+#include "mp_overlay.h"
 #include <stdlib.h>
 #include <time.h>
 
@@ -473,6 +475,11 @@ typedef struct {
     int weapons_granted_round;
     int coop_weapons_published;
     char hud[200];
+    int coop_slot;              /* host co-op save slot (0=off, 1..3) */
+    int coop_loaded;            /* 1 once startup co-op save load has been attempted */
+    char coop_save_dir[512];    /* directory for coop_slot_<N>.save */
+    uint32_t now_ms;            /* last frame timestamp from mpg_frame */
+    MpOverlayState overlay;     /* structured overlay state synced from notices */
 } MpSession;
 
 static MpSession mpg;
@@ -519,8 +526,11 @@ static void mpg_say(const char *format, ...)
  *   created=<seconds since 1970>
  * It is deleted here, so the next start is a normal game again. 1 with cfg filled, 0 for no session, -1 for a file
  * that can't be used (why). */
+static int mpg_session_coop_slot;
+
 static int mpg_read_session(const char *path, MpConfig *cfg, char *why, size_t why_size)
 {
+    mpg_session_coop_slot = 0;
     FILE *f = fopen(path, "rb");
     char line[256];
     long long created = 0;
@@ -560,6 +570,10 @@ static int mpg_read_session(const char *path, MpConfig *cfg, char *why, size_t w
             cfg->friendly_fire = atoi(v) == 1;
         else if (!strcmp(line, "coop_enemies"))
             cfg->coop_enemies = atoi(v) == 1;
+        else if (!strcmp(line, "coop_slot")) {
+            int slot = atoi(v);
+            mpg_session_coop_slot = mp_coop_valid_slot(slot) ? slot : 0;
+        }
         else if (!strcmp(line, "allow_mods"))
             cfg->allow_mods = atoi(v) == 1;
         else if (!strcmp(line, "mods_active"))
@@ -608,6 +622,114 @@ static int mpg_read_session(const char *path, MpConfig *cfg, char *why, size_t w
 /* ---- start ----------------------------------------------------------------------------------- */
 
 /* With a session: opens the network. 1 when multiplayer is on. */
+static void mpg_coop_save_dir_from_status(const char *status_path, char *out, size_t out_cap)
+{
+    const char *slash, *bslash, *sep;
+    if (!out || out_cap == 0)
+        return;
+    if (!status_path || !status_path[0]) {
+        snprintf(out, out_cap, ".");
+        return;
+    }
+    slash = strrchr(status_path, '/');
+    bslash = strrchr(status_path, '\\');
+    sep = (slash && bslash) ? (slash > bslash ? slash : bslash) : (slash ? slash : bslash);
+    if (!sep) {
+        snprintf(out, out_cap, ".");
+    } else if (sep == status_path) {
+        snprintf(out, out_cap, "/");
+    } else {
+        size_t len = (size_t)(sep - status_path);
+        if (len >= out_cap)
+            len = out_cap - 1;
+        memcpy(out, status_path, len);
+        out[len] = 0;
+    }
+}
+
+static int mpg_coop_save_now(void)
+{
+    MpCoopSaveData data;
+    char path[600];
+    const char *dir;
+    int i, dropped = 0;
+    if (!mpg.on || !mpg.started || !mpg.coop_loaded || mpg.net.cfg.role != MP_HOST || mpg.net.cfg.mode != MP_MODE_COOP ||
+        !mp_coop_valid_slot(mpg.coop_slot))
+        return 0;
+    if (!mpg.coop_save_dir[0] && mpg.status_path[0])
+        mpg_coop_save_dir_from_status(mpg.status_path, mpg.coop_save_dir, sizeof mpg.coop_save_dir);
+    dir = mpg.coop_save_dir[0] ? mpg.coop_save_dir : ".";
+    if (!mp_coop_slot_path(dir, mpg.coop_slot, path, sizeof path))
+        return 0;
+    mp_coop_save_init(&data, mpg.coop_slot, mpg.level_now[0] ? mpg.level_now : mpg.net.cfg.level);
+    data.saved_at = (int64_t)time(NULL);
+    data.difficulty = mpg.net.cfg.difficulty;
+    data.friendly_fire = mpg.net.cfg.friendly_fire;
+    data.coop_enemies = mpg.net.cfg.coop_enemies;
+    mp_coop_save_add_player(&data, mpg.net.cfg.name);
+    for (i = 0; i < MP_MAX_PLAYERS; i++)
+        if (mpg.net.peers[i].used && mpg.net.peers[i].name[0])
+            mp_coop_save_add_player(&data, mpg.net.peers[i].name);
+    for (i = 0; i < mpg.net.world.count; i++) {
+        const MpWorldEntry *e = &mpg.net.world.e[i];
+        if (!mp_coop_fact_is_transient((int)e->type)) {
+            if (!mp_coop_save_set_fact(&data, (int)e->type, e->key, e->value))
+                dropped++;
+        }
+    }
+    if (!mp_coop_save_write(&data, path)) {
+        mpg_say("co-op save: failed writing slot %d to %s", mpg.coop_slot, path);
+        return 0;
+    }
+    if (dropped > 0)
+        mpg_say("co-op save: warning: dropped %d facts (limit %d)", dropped, MP_COOP_MAX_FACTS);
+    mpg_say("co-op save: saved slot %d (%d facts, level %s)", mpg.coop_slot, data.fact_count, data.level);
+    return 1;
+}
+
+static int mpg_coop_load_on_start(void)
+{
+    MpCoopSaveData data;
+    char path[600];
+    const char *dir;
+    int i, loaded = 0;
+    if (!mpg.on || mpg.coop_loaded || mpg.net.cfg.role != MP_HOST || mpg.net.cfg.mode != MP_MODE_COOP ||
+        !mp_coop_valid_slot(mpg.coop_slot))
+        return 0;
+    mpg.coop_loaded = 1;
+    if (!mpg.coop_save_dir[0] && mpg.status_path[0])
+        mpg_coop_save_dir_from_status(mpg.status_path, mpg.coop_save_dir, sizeof mpg.coop_save_dir);
+    dir = mpg.coop_save_dir[0] ? mpg.coop_save_dir : ".";
+    if (!mp_coop_slot_path(dir, mpg.coop_slot, path, sizeof path))
+        return 0;
+    if (!mp_coop_save_load(&data, path))
+        return 0;
+    if (data.level[0]) {
+        int ok = 1, k;
+        for (k = 0; data.level[k]; k++)
+            if (!((data.level[k] >= 'A' && data.level[k] <= 'Z') ||
+                  (data.level[k] >= '0' && data.level[k] <= '9') || data.level[k] == '_'))
+                ok = 0;
+        if (ok) {
+            size_t len = strlen(data.level);
+            if (len < sizeof mpg.net.cfg.level)
+                memcpy(mpg.net.cfg.level, data.level, len + 1);
+        }
+    }
+    if (data.difficulty >= 1 && data.difficulty <= 4)
+        mpg.net.cfg.difficulty = data.difficulty;
+    mpg.net.cfg.friendly_fire = data.friendly_fire ? 1 : 0;
+    mpg.net.cfg.coop_enemies = data.coop_enemies ? 1 : 0;
+    for (i = 0; i < data.fact_count; i++) {
+        if (!mp_coop_fact_is_transient(data.facts[i].type)) {
+            mp_world_set(&mpg.net, data.facts[i].type, data.facts[i].key, data.facts[i].value);
+            loaded++;
+        }
+    }
+    mpg_say("co-op save: loaded slot %d (%d facts, level %s)", mpg.coop_slot, loaded, data.level);
+    return loaded;
+}
+
 static int mpg_begin(const MpGameOps *ops, const MpConfig *cfg)
 {
     int i;
@@ -631,6 +753,10 @@ static int mpg_begin(const MpGameOps *ops, const MpConfig *cfg)
         mpg_say("multiplayer is off: %s", mpg.net.error);
         return 0;
     }
+    mpg.coop_slot = mpg_session_coop_slot;
+    mpg_session_coop_slot = 0;
+    mp_ovl_init(&mpg.overlay);
+    mp_ovl_build_menu(&mpg.overlay, cfg->role == MP_HOST);
     mpg.on = 1;
     return 1;
 }
@@ -643,12 +769,19 @@ static void mpg_notice(const char *text)
     if (!strcmp(mpg.notice, text))
         return;
     snprintf(mpg.notice, sizeof mpg.notice, "%s", text);
+    if (mpg.notice[0]) {
+        mp_ovl_set_hud(&mpg.overlay, 0, mpg.notice);
+        mp_ovl_push_feed(&mpg.overlay, mpg.notice, 0, mpg.now_ms, MP_OVL_FEED_MS);
+    } else {
+        mp_ovl_set_hud(&mpg.overlay, 0, "");
+    }
     if (mpg.ops.notice)
         mpg.ops.notice(mpg.notice[0] ? mpg.notice : NULL);
 }
 
 static void mpg_end(void)
 {
+    mpg_coop_save_now();
     mpg_notice(NULL);
     if (mpg.on)
         mp_close(&mpg.net);
@@ -692,6 +825,7 @@ static void mpg_menu_ready(void)
         return;
     mpg.started = 1;
     mpg_notice(NULL);
+    mpg_coop_load_on_start();
     {
         /* the host's difficulty, for everyone: GeneralPreLevelSetup and AISetup read it as each level starts */
         static const char *names[] = { "", "easy", "normal", "hard", "mythos" };
@@ -737,6 +871,7 @@ static void mpg_new_level(void)
     mpg.level_since = 0;
     mpg.level_count++;
     mpg.level_changed = 1;
+    mpg_coop_save_now();
     memset(mpg.kill_tried, 0, sizeof mpg.kill_tried);
     mpg.door_count = 0;
     mpg.door_scan = 0;
@@ -3674,6 +3809,10 @@ static void mpg_show(uint32_t now)
 
 static void mpg_frame(uint32_t now)
 {
+    mpg.now_ms = now;
+    mp_ovl_prune_feed(&mpg.overlay, now);
+    if (!mpg.coop_loaded && mpg.on)
+        mpg_coop_load_on_start();
     MpState mine, *state = NULL;
     uint32_t player;
     int i, slot, here = 0;
