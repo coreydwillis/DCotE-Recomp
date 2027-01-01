@@ -61,7 +61,7 @@ static struct timespec binds_mtime;
 static int sdl_state;            // 0 not started, 1 running, -1 SDL_Init failed
 static SDL_Gamepad *pad;
 static Gyro motion;
-static int has_motion, motion_on, motion_logged;   // the open controller has a gyroscope and an accelerometer; their reports are on
+static int has_motion, motion_on, motion_logged, motion_fail_logged;   // the open controller has a gyroscope and an accelerometer; their reports are on
 static uint8_t keys[256], held[256];
 static int buttons, held_buttons;
 static uint32_t now_buttons, prev_buttons;
@@ -322,11 +322,17 @@ void coc_pad_poll(void) {
     for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT && b < 32; b++) if (SDL_GetGamepadButton(pad, (SDL_GamepadButton)b)) now_buttons |= 1u << b;
     if (has_motion && (coc_cfg.pad_gyro != 0) != motion_on) {     // the reports cost battery on a wireless pad, so only while it's used
         int want = coc_cfg.pad_gyro != 0;
-        if (SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, want) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, want)) {
+        bool g = SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, want);      // both, whatever the first one does
+        bool a = SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, want);
+        if (g && a) {
             motion_on = want;
             gyro_reset(&motion);
             motion_logged = 0;
-        } else { rt_log("[pad] gyro: could not switch the sensors %s: %s", want ? "on" : "off", SDL_GetError()); has_motion = 0; }
+            motion_fail_logged = 0;
+        } else if (!motion_fail_logged) {     // it is tried again on the next update; say so once
+            motion_fail_logged = 1;
+            rt_log("[pad] gyro: could not switch the sensors %s: %s", want ? "on" : "off", SDL_GetError());
+        }
     }
     if (has_motion && motion_on) {
         float gv[3], av[3];
