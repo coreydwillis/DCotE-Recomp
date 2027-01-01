@@ -652,7 +652,7 @@ static int mpg_coop_save_now(void)
     MpCoopSaveData data;
     char path[600];
     const char *dir;
-    int i;
+    int i, dropped = 0;
     if (!mpg.on || !mpg.coop_loaded || mpg.net.cfg.role != MP_HOST || mpg.net.cfg.mode != MP_MODE_COOP ||
         !mp_coop_valid_slot(mpg.coop_slot))
         return 0;
@@ -672,13 +672,17 @@ static int mpg_coop_save_now(void)
             mp_coop_save_add_player(&data, mpg.net.peers[i].name);
     for (i = 0; i < mpg.net.world.count; i++) {
         const MpWorldEntry *e = &mpg.net.world.e[i];
-        if (!mp_coop_fact_is_transient((int)e->type))
-            mp_coop_save_set_fact(&data, (int)e->type, e->key, e->value);
+        if (!mp_coop_fact_is_transient((int)e->type)) {
+            if (!mp_coop_save_set_fact(&data, (int)e->type, e->key, e->value))
+                dropped++;
+        }
     }
     if (!mp_coop_save_write(&data, path)) {
         mpg_say("co-op save: failed writing slot %d to %s", mpg.coop_slot, path);
         return 0;
     }
+    if (dropped > 0)
+        mpg_say("co-op save: warning: dropped %d facts (limit %d)", dropped, MP_COOP_MAX_FACTS);
     mpg_say("co-op save: saved slot %d (%d facts, level %s)", mpg.coop_slot, data.fact_count, data.level);
     return 1;
 }
@@ -700,6 +704,22 @@ static int mpg_coop_load_on_start(void)
         return 0;
     if (!mp_coop_save_load(&data, path))
         return 0;
+    if (data.level[0]) {
+        int ok = 1, k;
+        for (k = 0; data.level[k]; k++)
+            if (!((data.level[k] >= 'A' && data.level[k] <= 'Z') ||
+                  (data.level[k] >= '0' && data.level[k] <= '9') || data.level[k] == '_'))
+                ok = 0;
+        if (ok) {
+            size_t len = strlen(data.level);
+            if (len < sizeof mpg.net.cfg.level)
+                memcpy(mpg.net.cfg.level, data.level, len + 1);
+        }
+    }
+    if (data.difficulty >= 1 && data.difficulty <= 4)
+        mpg.net.cfg.difficulty = data.difficulty;
+    mpg.net.cfg.friendly_fire = data.friendly_fire ? 1 : 0;
+    mpg.net.cfg.coop_enemies = data.coop_enemies ? 1 : 0;
     for (i = 0; i < data.fact_count; i++) {
         if (!mp_coop_fact_is_transient(data.facts[i].type)) {
             mp_world_set(&mpg.net, data.facts[i].type, data.facts[i].key, data.facts[i].value);
@@ -3790,6 +3810,7 @@ static void mpg_show(uint32_t now)
 static void mpg_frame(uint32_t now)
 {
     mpg.now_ms = now;
+    mp_ovl_prune_feed(&mpg.overlay, now);
     MpState mine, *state = NULL;
     uint32_t player;
     int i, slot, here = 0;

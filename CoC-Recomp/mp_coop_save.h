@@ -16,15 +16,16 @@
 #define MP_COOP_SAVE_HEADER "DCOTECOOPSAVE1"
 #define MP_COOP_SAVE_SLOTS 3
 #define MP_COOP_MAX_PLAYERS 8
-#define MP_COOP_MAX_FACTS 512
+#define MP_COOP_MAX_FACTS 2048
 #define MP_COOP_LEVEL_MAX 48
 #define MP_COOP_NAME_MAX 64
 #define MP_COOP_KEY_MAX 96
 
 /* Fact types persisted in a co-op save (transient runtime types are excluded).
  * Values match mp_net.h: MP_W_HURT (11) and MP_W_RAN (14) are runtime-only counters. */
-#define MP_COOP_FACT_HURT 11
-#define MP_COOP_FACT_RAN  14
+#define MP_COOP_FACT_LEVEL 10
+#define MP_COOP_FACT_HURT  11
+#define MP_COOP_FACT_RAN   14
 
 typedef struct {
     int type;
@@ -69,7 +70,7 @@ static int mp_coop_valid_slot(int slot)
 
 static int mp_coop_fact_is_transient(int type)
 {
-    return type == MP_COOP_FACT_HURT || type == MP_COOP_FACT_RAN;
+    return type == MP_COOP_FACT_LEVEL || type == MP_COOP_FACT_HURT || type == MP_COOP_FACT_RAN;
 }
 
 static void mp_coop_save_init(MpCoopSaveData *data, int slot, const char *level)
@@ -144,7 +145,7 @@ static int mp_coop_atomic_replace(const char *tmp_path, const char *final_path)
 
 static int mp_coop_save_write(const MpCoopSaveData *data, const char *path)
 {
-    char tmp_path[520];
+    char tmp_path[1024];
     FILE *f;
     int i;
     if (!data || !path || !path[0] || !mp_coop_valid_slot(data->slot))
