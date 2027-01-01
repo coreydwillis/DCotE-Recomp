@@ -35,6 +35,9 @@ typedef struct CocCfg {
     int32_t pad_deadzone, pad_curve, pad_rumble_strength;      // percent (15, 100, 100)
     int32_t pad_gyro;               // 0 off, 1 lean by tilting, 2 aim, 3 aim only while the left trigger is held
     int32_t pad_gyro_sens, pad_gyro_invert;   // percent (100); 1: lean the other way
+    int32_t pad_bind[12];           // what each button does: PAD_ACT_ of pad_bindings.h; the buttons in the order of PAD_BTN_
+    int32_t pad_touchpad;           // PlayStation touchpad: 0 nothing, 1 its two halves are buttons
+    int32_t pad_touchpad_left, pad_touchpad_right;   // TOUCHPAD_ACT_ of touchpad_buttons.h (1 Back, 2 Start)
     // game
     int32_t language;               // 0 English, 1 German, 2 French
     int32_t czech;                  // 1: the voices of the Czech dub, from mods/.VoicePacks/Czech
