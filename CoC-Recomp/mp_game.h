@@ -653,7 +653,7 @@ static int mpg_coop_save_now(void)
     char path[600];
     const char *dir;
     int i, dropped = 0;
-    if (!mpg.on || !mpg.coop_loaded || mpg.net.cfg.role != MP_HOST || mpg.net.cfg.mode != MP_MODE_COOP ||
+    if (!mpg.on || !mpg.started || !mpg.coop_loaded || mpg.net.cfg.role != MP_HOST || mpg.net.cfg.mode != MP_MODE_COOP ||
         !mp_coop_valid_slot(mpg.coop_slot))
         return 0;
     if (!mpg.coop_save_dir[0] && mpg.status_path[0])
