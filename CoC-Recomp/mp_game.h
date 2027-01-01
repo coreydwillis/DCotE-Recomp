@@ -825,6 +825,7 @@ static void mpg_menu_ready(void)
         return;
     mpg.started = 1;
     mpg_notice(NULL);
+    mpg_coop_load_on_start();
     {
         /* the host's difficulty, for everyone: GeneralPreLevelSetup and AISetup read it as each level starts */
         static const char *names[] = { "", "easy", "normal", "hard", "mythos" };
@@ -840,7 +841,6 @@ static void mpg_menu_ready(void)
             mpg_say("co-op enemies %s, as the host chose", mpg.net.host_coop_enemies ? "on" : "off");
         }
     }
-    mpg_coop_load_on_start();
     snprintf(mpg.level_now, sizeof mpg.level_now, "%s", mpg.net.cfg.level);
     mpg_say("starting %s", mpg.net.cfg.level);
     mpg.ops.start_level(mpg.net.cfg.level);
@@ -3811,6 +3811,8 @@ static void mpg_frame(uint32_t now)
 {
     mpg.now_ms = now;
     mp_ovl_prune_feed(&mpg.overlay, now);
+    if (!mpg.coop_loaded && mpg.on)
+        mpg_coop_load_on_start();
     MpState mine, *state = NULL;
     uint32_t player;
     int i, slot, here = 0;

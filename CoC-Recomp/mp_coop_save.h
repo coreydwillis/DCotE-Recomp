@@ -22,7 +22,7 @@
 #define MP_COOP_KEY_MAX 96
 
 /* Fact types persisted in a co-op save (transient runtime types are excluded).
- * Values match mp_net.h: MP_W_HURT (11) and MP_W_RAN (14) are runtime-only counters. */
+ * Values match mp_net.h: MP_W_LEVEL (10), MP_W_HURT (11), and MP_W_RAN (14) are transient runtime/coordination state. */
 #define MP_COOP_FACT_LEVEL 10
 #define MP_COOP_FACT_HURT  11
 #define MP_COOP_FACT_RAN   14
