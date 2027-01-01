@@ -36,11 +36,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(cat VERSION)
+          jq_field() { sed -n "s/^ *\"$2\": \"\(.*\)\",*$/\1/p" "$1"; }
+          macjson=$(find dl/mac -name recomp.json); linjson=$(find dl/linux -name recomp-linux.json)
+          version=$(jq_field "$macjson" version); commit=$(jq_field "$macjson" commit)
+          [ -n "$version" ] && [ "$version" = "$(jq_field "$linjson" version)" ] && [ "$commit" = "$(jq_field "$linjson" commit)" ] || { echo "the runs are not builds of one version and commit"; exit 1; }
           mac=$(find dl/mac -name "DCoTE_Recomp_${version}_macOS.zip")
           lin=$(find dl/linux -name "DCoTE_Recomp_${version}_Linux_x86_64.tar.zst")
-          [ -n "$mac" ] && [ -n "$lin" ] || { echo "the runs are not builds of $version"; exit 1; }
-          grep -q "\"commit\": \"$(git rev-parse HEAD)\"" "$(dirname "$mac")/recomp.json" || { echo "the macOS build is not of this commit"; exit 1; }
-          grep -q "\"commit\": \"$(git rev-parse HEAD)\"" "$(dirname "$lin")/recomp-linux.json" || { echo "the Linux build is not of this commit"; exit 1; }
-          gh release create "$version" --prerelease --target "$GITHUB_SHA" --title "$version" --notes-file "${{ inputs.notes_file }}" \
-            "$mac" "$lin" "$(dirname "$mac")/recomp.json" "$(dirname "$lin")/recomp-linux.json"
+          [ -n "$mac" ] && [ -n "$lin" ] || { echo "the archives of $version are missing"; exit 1; }
+          gh release create "$version" --prerelease --target "$commit" --title "$version" --notes-file "${{ inputs.notes_file }}" \
+            "$mac" "$lin" "$macjson" "$linjson"
