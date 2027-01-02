@@ -2666,6 +2666,68 @@ static void mpg_match_set(const char *key, int32_t value)
     mp_world_set(&mpg.net, MP_W_MATCH, key, value);
 }
 
+static int mpg_rule_set_difficulty(int d)
+{
+    if (!mpg.on || mpg.net.cfg.role != MP_HOST || d < 1 || d > 4)
+        return 0;
+    mpg.net.cfg.difficulty = d;
+    if (mpg.ops.set_difficulty)
+        mpg.ops.set_difficulty(d);
+    mpg_match_set("rule/diff", d);
+    return 1;
+}
+
+static int mpg_rule_set_ff(int on)
+{
+    on = on ? 1 : 0;
+    if (!mpg.on || mpg.net.cfg.role != MP_HOST)
+        return 0;
+    mpg.net.cfg.friendly_fire = on;
+    mpg_match_set("rule/ff", on);
+    return 1;
+}
+
+static int mpg_rule_set_enemies(int on)
+{
+    on = on ? 1 : 0;
+    if (!mpg.on || mpg.net.cfg.role != MP_HOST)
+        return 0;
+    mpg.net.cfg.coop_enemies = on;
+    mpg_match_set("rule/enemies", on);
+    return 1;
+}
+
+static void mpg_sync_rules_from_world(uint32_t now)
+{
+    int32_t v;
+    if (!mpg.on || mpg.net.cfg.role == MP_HOST)
+        return;
+    if (mp_world_value(&mpg.net, MP_W_MATCH, "rule/diff", &v) && v >= 1 && v <= 4 &&
+        v != mpg.net.host_difficulty) {
+        static const char *const names[5] = { "", "Easy", "Normal", "Hard", "Mythos" };
+        char msg[MP_OVL_LINE_MAX];
+        mpg.net.host_difficulty = (int)v;
+        if (mpg.ops.set_difficulty)
+            mpg.ops.set_difficulty((int)v);
+        snprintf(msg, sizeof msg, "Host set difficulty to %s (applies next load).", names[v]);
+        mp_ovl_push_feed(&mpg.overlay, msg, 0, now, MP_OVL_FEED_MS);
+    }
+    if (mp_world_value(&mpg.net, MP_W_MATCH, "rule/ff", &v) && (v == 0 || v == 1) &&
+        v != mpg.net.host_friendly_fire) {
+        mpg.net.host_friendly_fire = (int)v;
+        mp_ovl_push_feed(&mpg.overlay,
+                         v ? "Host turned friendly fire ON." : "Host turned friendly fire OFF.",
+                         0, now, MP_OVL_FEED_MS);
+    }
+    if (mp_world_value(&mpg.net, MP_W_MATCH, "rule/enemies", &v) && (v == 0 || v == 1) &&
+        v != mpg.net.host_coop_enemies) {
+        mpg.net.host_coop_enemies = (int)v;
+        mp_ovl_push_feed(&mpg.overlay,
+                         v ? "Host turned twice the enemies ON (next load)." : "Host turned twice the enemies OFF (next load).",
+                         0, now, MP_OVL_FEED_MS);
+    }
+}
+
 static int mpg_team_of(int slot)
 {
     char key[24];
@@ -3967,6 +4029,7 @@ static void mpg_frame(uint32_t now)
         mpg_new_level();
     }
     mp_update(&mpg.net, state, now);
+    mpg_sync_rules_from_world(now);
     mpg_players(now);
     if (mpg.started)
         mpg_show(now);
