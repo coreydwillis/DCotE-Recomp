@@ -1341,6 +1341,8 @@ static uint32_t mp_world_read(MpNet *n, MpBuf *b, MpWorld *into, uint32_t have, 
             ((got[k].type == MP_W_GATE || got[k].type == MP_W_LEVEL) && (got[k].value < 1 || got[k].value > MP_MAX_PLAYERS)) ||
             (got[k].type == MP_W_HURT && got[k].value < 0))
             continue;
+        if (renumber && got[k].type == MP_W_MATCH && !strncmp(got[k].key, "rule/", 5))
+            continue;   /* rule/ keys are host-authoritative */
         if (renumber && (got[k].type == MP_W_GATE || got[k].type == MP_W_LEVEL))
             got[k].value = renumber + 1;   /* the host knows which player it came from */
         if (!renumber)
